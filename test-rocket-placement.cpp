@@ -129,7 +129,7 @@ static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int
 // identity the resident expert cache could hold it under.
 static bool moe_supported(ggml_backend_dev_t dev, int K, int N, int n_expert, int n_tokens,
                           ggml_type wt, const char * name, int n_used_in = 4,
-                          int32_t src1_prec = 0) {
+                          int32_t src1_prec = 0, int32_t acc_prec = 0) {
     const int n_used = n_used_in;
     ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
@@ -139,6 +139,7 @@ static bool moe_supported(ggml_backend_dev_t dev, int K, int N, int n_expert, in
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
     ggml_tensor * dst = ggml_mul_mat_id(ctx, as, b, ids);
     if (src1_prec) ((int32_t *) dst->op_params)[3] = src1_prec;   // the activation's slot
+    if (acc_prec)  ((int32_t *) dst->op_params)[0] = acc_prec;    // the accumulator's slot
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -190,6 +191,18 @@ static int moe_child(const char * moe, const char * budget_mb) {
                "MoE: Q8_0 experts, src1 F32 declared -> CPU (Mistral4's down_exps)" );
         CHECK( !moe_supported(dev, EK, EN, NE, NT, GGML_TYPE_Q8_0, "blk.21.ffn_down_exps.weight", 4, 20),
                "MoE: Q8_0 experts, src1 F16 declared -> CPU (the native route is int8)" );
+        // NVFP4 experts at Inkling-2-Mini's gate_up shape (2304x2304, 8 used; 32 of its 128
+        // experts, which keeps M_e at 128 and the reservation small). llama.cpp declares a BF16
+        // accumulator on every NVFP4 matmul. The native route's int32 partials and fp32 combine
+        // meet it, and so does the pre-scaled fp16 fallback; an F32 declaration is still met
+        // by no route. The decline comes first: it charges nothing to the ledger.
+        CHECK( !moe_supported(dev, 2304, 2304, 32, NT, GGML_TYPE_NVFP4,
+                              "blk.22.ffn_gate_up_exps.weight", 8, 0, 10),
+               "MoE: NVFP4 experts, acc F32 declared  -> CPU" );
+        CHECK( moe_supported(dev, 2304, 2304, 32, NT, GGML_TYPE_NVFP4,
+                             "blk.23.ffn_gate_up_exps.weight", 8, 0, 15) == !rk76,
+               rk76 ? "MoE: NVFP4 experts, acc BF16 declared -> CPU (rk3576)"
+                    : "MoE: NVFP4 experts, acc BF16 declared -> offload (int8 native, pre-scaled fallback)" );
         // A quantized expert stack that fits: the native-quant route, which is the only MoE
         // route measured to WIN. RK3576 declines it -- there is no encoder for this
         // datapath on that part, so claiming it would hand the scheduler host-reference work.
@@ -497,7 +510,14 @@ int main() {
     // the canonical accepted F16 GEMM above with ONE declaration added, so a decline here is the
     // declaration's. Values: F32 10, BF16 15, F16 20, Q8 30, Q4 40.
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 10), "acc F32 declared   -> CPU (no route writes an fp32 result)" );
-    CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 15), "acc BF16 declared  -> CPU" );
+    CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 15), "acc BF16 declared  -> CPU (an F16 weight takes no pre-scale)" );
+    // A quantized weight meets BF16: every route it takes is the dequant->fp16 one under the
+    // power-of-two pre-scale, which bounds each fp16 intermediate by K. NVFP4 is the weight
+    // llama.cpp declares it for. The RK3576 takes no quantized weight at all.
+    CHECK(  mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 15) == !rk76,
+           rk76 ? "NVFP4 leaf, acc BF16 declared -> CPU (no dequant->fp16 on rk3576)"
+                : "NVFP4 leaf, acc BF16 declared -> offload (pre-scaled dequant->fp16)" );
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 10), "NVFP4 leaf, acc F32 declared  -> CPU" );
     CHECK(  mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 20), "acc F16 declared   -> offload" );
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 3, 10), "src1 F32 declared  -> CPU (the activation is converted)" );
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 3, 15), "src1 BF16 declared -> CPU" );

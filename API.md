@@ -208,7 +208,8 @@ must leave the op to one that can, and `supports_op` declines these:
 
 | Declaration | Declined when | Why |
 |---|---|---|
-| Accumulator of a `MUL_MAT` / `MUL_MAT_ID` | F32 or BF16 | No route guarantees an fp32 result. The fp16 route writes fp16, and with `ROCKET_KACC` on, its default, sums the K-partials in fp16. The RK3576 route writes int8 through its requant. The bf16, int8 and int4 routes write fp32 or int32 but fall back to the fp16 route when they decline. |
+| Accumulator of a `MUL_MAT` / `MUL_MAT_ID` | F32 | No route guarantees an fp32 result. The fp16 route writes fp16, and with `ROCKET_KACC` on, its default, sums the K-partials in fp16. The RK3576 route writes int8 through its requant. The bf16, int8 and int4 routes write fp32 or int32 but fall back to the fp16 route when they decline. |
+| Accumulator of a `MUL_MAT` / `MUL_MAT_ID` | BF16, except on a ggml-quantized weight on the RK3588 | BF16 asks for fp32's range at less than fp16's precision. A quantized weight reaches only the fp16 route, which scales it by a power of two to below 1 so no fp16 sum passes K, and the native-quant expert route, which sums in int32 and fp32. An F16, F32 or BF16 weight can reach the int8, int4 and bf16 routes, which take no such scale. |
 | Activation (`src1`) of a `MUL_MAT` / `MUL_MAT_ID` | Declared above the route's own rank | The fp16 route converts the activation to fp16. `ROCKET_INT8`, the RK3576 route and the [native-quant expert](README.md#terms) route quantize it to int8, and `ROCKET_INT4` to int4. `supports_op` takes the lowest rank the op could reach, because every route falls back to fp16 and the quantizing routes are tried first. |
 | `GGML_HINT_SRC0_IS_HADAMARD` on a `MUL_MAT` | Always | The CPU backend runs it as a fast Walsh-Hadamard transform, O(n log n) a row and exact in f32. Here it would be a dense n × n fp16 GEMM. |
 
@@ -219,6 +220,10 @@ every route. In llama.cpp b11242 these declarations reach an offloadable op:
 - An F32 accumulator on the `ffn_down` and attention output of GLM-4, GLM-4-MoE and JAIS-2, on
   MiniMax-M3's attention output, and on DeepSeek-V4's expert router
 - A per-weight activation rank, which a GGUF can store in `general.tensor_extra`
+
+llama.cpp builds from 2026-11-21 also declare a BF16 accumulator on every `MUL_MAT` and
+`MUL_MAT_ID` whose weight is NVFP4. The GGUF applies each tensor's global scale after the matmul,
+so the raw product runs past fp16's range.
 
 The Hadamard tag appears around a quantized KV cache (`-ctk` / `-ctv` with a quantized type) and
 in DeepSeek's lightning indexer.

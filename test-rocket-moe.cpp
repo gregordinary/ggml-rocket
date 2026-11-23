@@ -24,6 +24,17 @@
  *   weight, which is what forces the merge's rounding right-shift rather than its exact
  *   left-shift), and the dequantize-once-requantize route for Q4_K and Q8_0.
  *
+ * Two ggml.h contracts on the routing: an id of -1 skips its slot and zeroes that slot's row
+ * of the result, and one expert may be chosen by two slots of the same token. Both are run on
+ * both routes against the CPU backend.
+ *
+ * NVFP4 at its RAW decode range, the weight before the per-tensor global scale a GGUF applies
+ * after the matmul, with the BF16 accumulator llama.cpp declares on it: on the native route,
+ * and on the fp16 route under the power-of-two weight pre-scale (an unnamed stack, which the
+ * native route cannot hold). One token's input is the sign pattern of its expert's first
+ * weight row, which puts that output at sum_k |w|, far past fp16's 65504; a control runs the
+ * same fp16-route op undeclared and must overflow, or the declared case proves nothing.
+ *
  * Two properties that are not visible in the output values get their own gates:
  *
  *   THE NATIVE ROUTE ACTUALLY RAN. It declines silently (to a correct fp16 result) on a
@@ -68,7 +79,10 @@
 // deliberately blows past that so the merge has to take its rounding right-shift branch --
 // the path a real model reaches in its later layers (spread up to 9-10 octaves) and the one
 // whose error placement the e_ref rule exists to control.
-enum wrange { FLAT, WIDE };
+//
+// RAW is NVFP4's range before its per-tensor global scale: a weight of amplitude ~1800, under
+// NVFP4's 2688 ceiling (an E2M1 code up to 6 times a UE4M3 scale up to 448).
+enum wrange { FLAT, WIDE, RAW };
 
 // One MoE config + its routing. Wf[e] is expert e's weight [N rows x K] (f32, to be
 // converted / quantized into the tensor); Xf is B [n_tokens][ne11][K] f32 row-major;
@@ -80,6 +94,10 @@ struct moe_case {
     double    cos_min;          // aggregate cosine floor for this route
     bool      native;           // does the handler's native-quant route apply here?
     const char * name;
+    int32_t   acc      = 0;     // accumulator declaration written to op_params[0] (15 = BF16)
+    bool      skip_dup = false; // ids carry -1 (skipped slots) and duplicate experts per token
+    bool      unnamed  = false; // leave the stack unnamed: no resident identity, so the fp16 route
+    float     abs_tol  = 0.5f;  // the element bar's absolute tolerance (rk_compare)
 };
 
 // Deterministic expert weights. `range == WIDE` scales each 32-element K-block by a power
@@ -89,6 +107,7 @@ struct moe_case {
 // and n+13 of an expert identical, and expert e+1 its neighbour shifted three rows.
 static void fill_weights(std::vector<float> & w, int e, int K, int N, wrange range) {
     rk_fill(w, 1000u + (uint64_t)e, 0.3f);
+    if (range == RAW) for (float & v : w) v *= 6000.0f;
     if (range == WIDE) {
         for (size_t i = 0; i < w.size(); i++) {
             const int blk = (int)((i % (size_t)K) / 32);       // K-block index within the row
@@ -117,9 +136,10 @@ static bool run(ggml_backend_t backend, const moe_case & c, const char * wname,
     ggml_tensor * As  = ggml_new_tensor_3d(ctx, c.wt,           c.K, c.N,     c.n_expert);
     ggml_tensor * B   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  c.K, c.ne11,  c.n_tokens);
     ggml_tensor * Ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,  c.n_used, c.n_tokens);
-    ggml_set_name(As, wname);
+    if (!c.unnamed) ggml_set_name(As, wname);
     ggml_set_input(As); ggml_set_input(B); ggml_set_input(Ids);
     ggml_tensor * dst = ggml_mul_mat_id(ctx, As, B, Ids);     // -> [N, n_used, n_tokens]
+    if (c.acc) ((int32_t *)dst->op_params)[0] = c.acc;        // the accumulator's slot
     ggml_set_output(dst);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -142,6 +162,12 @@ static bool run(ggml_backend_t backend, const moe_case & c, const char * wname,
     ggml_backend_tensor_set(As,  aq.data(),  0, ggml_nbytes(As));
     ggml_backend_tensor_set(B,   Xf.data(),  0, ggml_nbytes(B));
     ggml_backend_tensor_set(Ids, ids.data(), 0, ggml_nbytes(Ids));
+    // A skipped slot's row must be WRITTEN zero, not found zero in a fresh buffer: start dst as
+    // NaN, which the comparison fails outright wherever it survives.
+    if (c.skip_dup) {
+        const std::vector<float> nan((size_t)c.N * c.n_used * c.n_tokens, NAN);
+        ggml_backend_tensor_set(dst, nan.data(), 0, ggml_nbytes(dst));
+    }
 
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "graph_compute failed\n"); ggml_backend_buffer_free(buf); ggml_free(ctx); return false;
@@ -162,7 +188,31 @@ static std::vector<int32_t> make_ids(const moe_case & c) {
     for (int t = 0; t < c.n_tokens; t++)
         for (int s = 0; s < c.n_used; s++)
             ids[(size_t)t*c.n_used + s] = (t*3 + s*7 + t/5) % (c.n_expert - 1);  // last expert stays empty
+    // Duplicates on every fourth token (slot 1 takes slot 0's expert), and the last slot of
+    // every third token skipped. With two slots some tokens are both: one row and one zero row.
+    if (c.skip_dup)
+        for (int t = 0; t < c.n_tokens; t++) {
+            int32_t * row = ids.data() + (size_t)t * c.n_used;
+            if (t % 4 == 1 && c.n_used >= 2) row[1] = row[0];
+            if (t % 3 == 0) row[c.n_used - 1] = -1;
+        }
     return ids;
+}
+
+// The RAW cases' worst output: token 0's input row (its first slot's) becomes the sign pattern
+// of its expert's first weight row, so that output is sum_k |w|, ~2e6 at K 2304 -- the value
+// an fp16 route overflows on without the pre-scale.
+static void raw_worst_case(const moe_case & c, const std::vector<std::vector<float>> & Wf,
+                           const std::vector<int32_t> & ids, std::vector<float> & Xf) {
+    const int x = ids[0];                                   // token 0, slot 0 (never skipped)
+    for (int k = 0; k < c.K; k++) Xf[(size_t)k] = Wf[(size_t)x][(size_t)k] < 0.0f ? -1.0f : 1.0f;
+}
+
+// A RAW result times 2^-12, the order of the per-tensor global scale an NVFP4 GGUF applies after
+// the matmul. Exact, on both sides of the comparison, so it changes no ratio; it puts the
+// element bar's 0.5 absolute floor at the scale it was written for.
+static void raw_to_model_range(std::vector<float> & v) {
+    for (float & x : v) x = ldexpf(x, -12);
 }
 
 // Input activations, with OUTLIER CHANNELS. ~1% of the K channels carry 20x the magnitude
@@ -216,6 +266,18 @@ int main() {
         // --- native-quant route: dequantize-once-requantize (no merge lever) ---
         { 1024, 128,  8, 1, 2,  64, GGML_TYPE_Q4_K,  FLAT, 0.9990, true,  "Q4_K  nG=2  (DeepSeek)       " },
         { 1152, 128,  8, 2, 2,  64, GGML_TYPE_Q8_0,  FLAT, 0.9990, true,  "Q8_0  nG=2  down             " },
+        // --- the routing contract: skipped slots and duplicate experts, on both routes ---
+        {  256, 128,  8, 1, 4,  64, GGML_TYPE_F16,   FLAT, 0.9999, false, "F16   skipped + duplicate ids", 0, true },
+        { 1152, 128,  8, 4, 4,  64, GGML_TYPE_Q8_0,  FLAT, 0.9990, true,  "Q8_0  skipped + duplicate ids", 0, true },
+        // --- NVFP4 at its raw range, BF16 accumulator declared (Inkling-2-Mini's K) ---
+        // The native case's element bar is the MXFP4 nG=4 case's, scaled to this case's noise.
+        // The int8 route's error is its activation rounding, ~ weight amplitude x sqrt(K):
+        // 1800 x 2^-12 = 0.44 against 0.3, and K 2304 against 2048, so 0.5 x 1.46 x 1.06 =
+        // 0.78. At 0.5 a host model of the route misses on 9 of 24 input draws (2-6 elements,
+        // the outlier channels' rounding tail); at 0.78 on none. The cosine and the per-row and
+        // per-column floors are the MXFP4 cases', unchanged. The fp16-route case keeps 0.5.
+        { 2304, 128,  8, 1, 2,  64, GGML_TYPE_NVFP4, RAW,  0.9990, true,  "NVFP4 raw, acc BF16, native  ", 15, false, false, 0.78f },
+        { 2304, 128,  8, 1, 2,  64, GGML_TYPE_NVFP4, RAW,  0.9999, false, "NVFP4 raw, acc BF16, fp16    ", 15, false, true },
     };
 
     ggml_backend_t cpu    = ggml_backend_cpu_init();
@@ -241,8 +303,9 @@ int main() {
         const moe_case & c = cases[ci];
         std::vector<std::vector<float>> Wf(c.n_expert, std::vector<float>((size_t)c.N * c.K));
         for (int e = 0; e < c.n_expert; e++) fill_weights(Wf[e], e, c.K, c.N, c.range);
-        const std::vector<float>   Xf  = make_input(c);
+        std::vector<float>         Xf  = make_input(c);
         const std::vector<int32_t> ids = make_ids(c);
+        if (c.range == RAW) raw_worst_case(c, Wf, ids, Xf);
 
         // A UNIQUE name per case: one rocket backend serves them all, and its resident
         // expert cache is name-keyed -- two cases sharing a name and a shape would have the
@@ -264,9 +327,10 @@ int main() {
             fprintf(stderr, "%s: backend run failed\n", c.name); fails++; continue;
         }
         if (!rk_route_check(rocket, "moe", mk, c.name)) fails++;
+        if (c.range == RAW) { raw_to_model_range(oc); raw_to_model_range(orr); }
 
         float max_abs, max_rel; long nbad;
-        const double cos = rk_compare(oc, orr, &max_abs, &max_rel, &nbad);
+        const double cos = rk_compare(oc, orr, &max_abs, &max_rel, &nbad, c.abs_tol);
 
         // Did the native route actually run? It declines to a CORRECT fp16 result, so the
         // numbers alone cannot tell -- without this the quant cases would pass vacuously.
@@ -358,6 +422,32 @@ int main() {
                c.name, ingested, ok ? "PASS" : "FAIL");
         if (!ok) fails++;
         n_native_cases++;
+    }
+
+    // --- control: the RAW fp16-route op UNDECLARED must overflow ---
+    //
+    // With no declaration the fp16 route takes no pre-scale, so the worst output's raw fp16 sum
+    // (~2e6) passes 65504 on the device and comes back non-finite. If it does not, the declared
+    // fp16-route case above would pass whether or not the pre-scale ran, and this gate fails.
+    {
+        moe_case c = { 2304, 128, 8, 1, 2, 64, GGML_TYPE_NVFP4, RAW, 0.0, false,
+                       "NVFP4 raw, undeclared, fp16 (control)" };
+        c.unnamed = true;
+        std::vector<std::vector<float>> Wf(c.n_expert, std::vector<float>((size_t)c.N * c.K));
+        for (int e = 0; e < c.n_expert; e++) fill_weights(Wf[e], e, c.K, c.N, c.range);
+        std::vector<float>         Xf  = make_input(c);
+        const std::vector<int32_t> ids = make_ids(c);
+        raw_worst_case(c, Wf, ids, Xf);
+        std::vector<float> orr;
+        long nonfinite = -1;
+        if (run(rocket, c, "", Wf, Xf, ids, orr)) {
+            nonfinite = 0;
+            for (float v : orr) if (!std::isfinite(v)) nonfinite++;
+        }
+        const bool pass = nonfinite > 0;
+        printf("%s %ld non-finite output(s) -> %s%s\n", c.name, nonfinite, pass ? "PASS" : "FAIL",
+               pass ? "" : "  (no overflow: the declared fp16-route case is vacuous)");
+        if (!pass) fails++;
     }
 
     // A run in which the native route never engaged would report ALL PASS while testing only

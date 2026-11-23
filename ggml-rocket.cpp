@@ -99,7 +99,15 @@ extern "C" {
 // weight name (rocket_weight_key) — NOT src0->data, which sched reuses across distinct
 // weights (keying on the address would serve a stale weight for the wrong tensor; see the
 // wcache member and rocket_weight_key).
-struct rocket_weight_entry { rocket_weights * w; int M, K, N; size_t bytes; };
+//
+// `pow2` is the power-of-two pre-scale the resident fp16 copy was packed under: it holds the
+// weight times 2^-pow2, and the unpack multiplies 2^pow2 back in. `prescaled` says the copy was
+// built under rocket_weight_to_fp16_pow2, which an op declaring an accumulator below F16 needs;
+// a copy built without it is 0 and false, and such an op re-packs it.
+struct rocket_weight_entry {
+    rocket_weights * w; int M, K, N; size_t bytes;
+    int pow2 = 0; bool prescaled = false;
+};
 
 // One resident rotated-int8 weight: the per-channel-quantized (and, when
 // Hadamard is on, pre-rotated) int8 weight + its per-channel scales. Built once
@@ -238,8 +246,9 @@ struct rocket_bf16_weight {
 // the dequant term alone. As a user knob it is dominated by ROCKET_QUANT_RESIDENT, which
 // holds the same fp16 footprint AND removes the per-call pack and upload as well.
 struct rocket_dq_weight {
-    std::vector<ggml_fp16_t> B16;  // [N*K] dequantized fp16
+    std::vector<ggml_fp16_t> B16;  // [N*K] dequantized fp16, times 2^-pow2
     int N, K; size_t bytes;
+    int pow2 = 0; bool prescaled = false;   // as in rocket_weight_entry
 };
 
 // One RESIDENT natively-quantized MoE expert weight: the expert's [N,K] GGUF-quant
@@ -3968,6 +3977,147 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// The power-of-two weight pre-scale, for an op that declares an accumulator below F16.
+//
+// An fp16 route holds three kinds of fp16 intermediate: the packed activation, the weight,
+// and the GEMM's output, including each K-partial the DPU adds under ROCKET_KACC. The
+// activation pack divides every row by its own largest magnitude, so |a| <= 1. If the weight
+// is also held below 1 in magnitude, every partial sum the GEMM forms is bounded by K:
+//
+//     |c[m,n]| = |sum_k a[m,k] * b[n,k]| <= sum_k |b[n,k]| < K
+//
+// and fp16 represents that for K <= RK_PRESCALE_MAX_K, whatever the weight's own range. So
+// the slice is written as B * 2^-e, with e chosen to put its largest magnitude in [0.5, 1),
+// and 2^e goes back into the fp32 per-row factor the unpack already multiplies by. Scaling by
+// a power of two moves only the exponent, so neither step rounds a value that stays in fp16's
+// normal range (2^-14 and up after the scale): the pre-scale adds no error of its own there
+// [host-computed]. The device GEMM is expected to commute with it the same way, since every
+// product of a slice moves by the same power of two [expected; gated by test-rocket-matmul and
+// test-rocket-moe on the board].
+//
+// NVFP4 is the type this exists for. Its raw decode is an E2M1 code (up to 6) times a UE4M3
+// sub-block scale (up to 448), so values reach 2688 [host-computed], and the per-tensor global
+// scale that brings them into a model's range is a separate F32 tensor multiplied in after the
+// matmul. llama.cpp declares a BF16 accumulator on every MUL_MAT and MUL_MAT_ID whose weight is
+// NVFP4. Raw, a product sum over K of a few thousand passes fp16's 65504.
+//
+// One decode pass. Each row is scaled by its own power of two as it is converted, and only the
+// rows whose own exponent sits below the slice's are then rescaled in fp16 by the difference.
+// That rescale is another power of two, exact on the same terms, and costs one pass over the
+// fp16 rows rather than a second decode.
+static const int64_t RK_PRESCALE_MAX_K = 65504;   // fp16's largest finite value
+
+// Does this op declare an accumulator below F16, so its fp16 routes take the pre-scale?
+// Defined with rocket_prec_declines, which decides which such ops are claimed at all.
+static bool rocket_op_prescale(const ggml_tensor * op);
+
+// Does rk_weight_row_f32 have a decoder for this type?
+static bool rk_weight_decodable(ggml_type t) {
+    if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) return true;
+    if (!ggml_is_quantized(t)) return false;
+    const ggml_type_traits * tr = ggml_get_type_traits(t);
+    return tr && tr->to_float;
+}
+
+// Row n of a row-major [N,K] weight of type t, decoded to f32 with ggml's own converters (the
+// values the CPU backend reads). The caller has checked rk_weight_decodable.
+static inline void rk_weight_row_f32(const void * B_src, ggml_type t, int64_t n, int64_t K,
+                                     float * frow) {
+    if (t == GGML_TYPE_F32) {
+        memcpy(frow, (const float *)B_src + n * K, (size_t)K * sizeof(float));
+    } else if (t == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row((const ggml_fp16_t *)B_src + n * K, frow, K);
+    } else if (t == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *)B_src + n * K, frow, K);
+    } else {
+        ggml_get_type_traits(t)->to_float((const char *)B_src + (size_t)n * ggml_row_size(t, K),
+                                          frow, K);
+    }
+}
+
+// Multiply K fp16 values by f in place, through fp32. Exact when f is a power of two and the
+// result stays in fp16's normal range; below it the result rounds as any fp16 subnormal does.
+static inline void rk_fp16_row_scale(ggml_fp16_t * d, int64_t K, float f) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    const float32x4_t vf = vdupq_n_f32(f);
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 4 <= K; k += 4)
+        vst1_f16(dh + k, vcvt_f16_f32(vmulq_f32(vcvt_f32_f16(vld1_f16(dh + k)), vf)));
+#endif
+    for (; k < K; k++) d[k] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(d[k]) * f);
+}
+
+// Convert a row-major [N,K] weight of any decodable type, F16 included, to fp16 as
+// B16 = B * 2^-pow2, with *pow2 chosen so the slice's largest finite magnitude lands in
+// [0.5, 1). Returns false for a type with no decoder. Rows fan across the persistent dequant
+// pool like rocket_weight_to_fp16's, and each pass is bit-identical to a serial one (disjoint
+// rows, no cross-row state). An all-zero slice comes back with *pow2 = 0.
+//
+// A non-finite element is not counted toward the maximum: an inf or NaN stays what it is under
+// any power of two, and the row's finite values still take the slice's scale.
+static bool rocket_weight_to_fp16_pow2(const void * B_src, ggml_type t, int64_t N, int64_t K,
+                                       ggml_fp16_t * B16, int * pow2) {
+    if (!rk_weight_decodable(t)) return false;
+    // A row's own exponent e: its largest finite magnitude is in [0.5, 1) * 2^e. INT_MIN marks
+    // a row with no finite nonzero value, which no scale changes.
+    std::vector<int> rexp((size_t)N, INT_MIN);
+    auto cvt_rows = [&](int64_t n0, int64_t n1) {
+        std::vector<float> frow((size_t)K);
+        for (int64_t n = n0; n < n1; n++) {
+            rk_weight_row_f32(B_src, t, n, K, frow.data());
+            float amax = 0.0f;
+            for (int64_t k = 0; k < K; k++) {
+                const float v = fabsf(frow[k]);
+                if (v > amax && v < INFINITY) amax = v;      // a NaN compares false too
+            }
+            int e = 0;
+            if (amax > 0.0f) {
+                frexpf(amax, &e);
+                // An f32-subnormal maximum would ask for 2^-e past f32's range, so the scale
+                // stops at 2^126; such a row then sits below 1 without reaching 0.5.
+                if (e < -126) e = -126;
+                const float f = ldexpf(1.0f, -e);
+                for (int64_t k = 0; k < K; k++) frow[k] *= f;
+                rexp[(size_t)n] = e;
+            }
+            ggml_fp32_to_fp16_row(frow.data(), B16 + n * K, K);
+        }
+    };
+    const int nthr = rocket_dequant_threads();
+    const bool serial = N < 64 || nthr <= 1;
+    auto fan = [&](const std::function<void(int64_t, int64_t)> & job) {
+        if (serial) { job(0, N); return; }
+        rocket_dequant_pool & pool = rocket_get_dequant_pool();
+        const int64_t per = (N + pool.size() - 1) / pool.size();
+        pool.run([&](int i) {
+            const int64_t n0 = (int64_t)i * per, n1 = n0 + per > N ? N : n0 + per;
+            if (n0 < n1) job(n0, n1);
+        });
+    };
+    fan(cvt_rows);
+
+    int emax = INT_MIN;
+    for (int64_t n = 0; n < N; n++) if (rexp[(size_t)n] > emax) emax = rexp[(size_t)n];
+    if (emax == INT_MIN) { *pow2 = 0; return true; }      // nothing finite and nonzero
+    fan([&](int64_t n0, int64_t n1) {
+        for (int64_t n = n0; n < n1; n++) {
+            const int e = rexp[(size_t)n];
+            if (e != INT_MIN && e < emax) rk_fp16_row_scale(B16 + n * K, K, ldexpf(1.0f, e - emax));
+        }
+    });
+    *pow2 = emax;
+    return true;
+}
+
+// Multiply a slice's 2^pow2 back into the per-row factors its unpack applies. Exact: a power of
+// two, on fp32 factors far inside fp32's range.
+static inline void rk_fold_pow2(float * scales, int64_t M, int pow2) {
+    if (pow2 == 0) return;
+    for (int64_t m = 0; m < M; m++) scales[m] = ldexpf(scales[m], pow2);
+}
+
 // The fp32 sibling, for the bf16 datapath: its matmul entry takes fp32 and truncates to
 // bf16 on the scatter, so this is the form that route needs. Same fan-out and the same
 // bit-identical-to-serial argument (disjoint output rows, no cross-row state). Only the
@@ -4371,7 +4521,8 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // Packs from b_src (fp16 [N,K]) -- src0->data for an F16 weight (zero-copy), or a
     // transient dequant buffer for a quantized one (ROCKET_QUANT_RESIDENT). The resident
     // BO becomes the only persistent fp16 copy, so the dequant buffer can be freed after.
-    auto build_resident = [&](int pack_m, const ggml_fp16_t * b_src) -> rocket_weights * {
+    auto build_resident = [&](int pack_m, const ggml_fp16_t * b_src,
+                              int pow2, bool prescaled) -> rocket_weights * {
         if (ctx->dev_resident_full) return nullptr;
         const size_t est = (size_t)N * K * sizeof(ggml_fp16_t);   // resident weight bytes (M-independent)
         if (ctx->cache_budget && ctx->resident_bytes + est > ctx->cache_budget) {
@@ -4410,7 +4561,7 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         // nw holds NPU BOs; free it if the cache insert (rehash / key copy) throws
         // before the map takes ownership. Dismissed once the insert has succeeded.
         rocketraii::scope_guard nw_guard([&] { rocket_weights_free(ctx->dev, nw); });
-        ctx->wcache[key] = { nw, pack_m, K, N, est };
+        ctx->wcache[key] = { nw, pack_m, K, N, est, pow2, prescaled };
         nw_guard.dismiss();
         ctx->resident_bytes += est;
         rk_f16_mark_resident(ctx, key);
@@ -4437,13 +4588,21 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // no re-pack thrash on mixed-length workloads — a later big prefill makes it resident on its
     // first >= max_tile call, and a smaller M against an already-resident weight returns -2 and
     // streams (leaving the resident weight intact for the big prefills).
-    const int max_tile = rocket_hw_current()->max_tile;
+    //
+    // An op that declares an accumulator below F16 needs the copy packed under the power-of-two
+    // pre-scale (rocket_weight_to_fp16_pow2). A copy packed without it is re-packed under it,
+    // as a shape change is, and from then on serves every op: the pre-scale is folded back at
+    // the unpack whoever reads it.
+    const int  max_tile = rocket_hw_current()->max_tile;
+    const bool prescale = rocket_op_prescale(dst);
+    int        w_pow2   = 0;                  // the resident copy holds the weight * 2^-w_pow2
     rocket_weights * w = nullptr;
     auto it = ctx->wcache.find(key);
     if (it != ctx->wcache.end()) {
-        if (it->second.K == K && it->second.N == N) {
-            w = it->second.w;
-        } else {                              // same buffer, different shape: re-pack
+        if (it->second.K == K && it->second.N == N && (!prescale || it->second.prescaled)) {
+            w      = it->second.w;
+            w_pow2 = it->second.pow2;
+        } else {                              // different shape, or not pre-scaled: re-pack
             rocket_ctx * dev = ctx->dev;
             rk_cache_evict(ctx->wcache, it, ctx->resident_bytes,
                            [dev](rocket_weight_entry & e) { rocket_weights_free(dev, e.w); });
@@ -4458,7 +4617,17 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         if (Mp < max_tile) { rk_f16_mark_streamed(ctx, key); return -1; }   // no resident pack
         const ggml_fp16_t * b_src;
         std::vector<ggml_fp16_t> b_dq;                    // transient dequant buffer (quant only)
-        if (ggml_is_quantized(src0->type)) {
+        int pow2 = 0;
+        if (prescale) {
+            // Decoded once under the pre-scale, F16 included, so the resident copy is bounded
+            // below 1 and the op's every fp16 intermediate by K.
+            b_dq.resize((size_t)N * K);
+            if (!rocket_weight_to_fp16_pow2(src0->data, src0->type, N, K, b_dq.data(), &pow2)) {
+                rk_f16_mark_streamed(ctx, key);
+                return -1;                                // undecodable type -> caller falls back
+            }
+            b_src = b_dq.data();
+        } else if (ggml_is_quantized(src0->type)) {
             // ROCKET_QUANT_RESIDENT: dequant the quantized weight to fp16 ONCE here (cache
             // miss). rocket_weights_pack copies it into the resident BOs, after which b_dq is
             // freed -- so prefill pays neither the per-call dequant nor the per-call packB the
@@ -4472,10 +4641,11 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         } else {
             b_src = (const ggml_fp16_t *)src0->data;      // F16 zero-copy (the original path)
         }
-        if (!(w = build_resident(Mp, b_src))) {          // window full / over budget -> mt path
+        if (!(w = build_resident(Mp, b_src, pow2, prescale))) {   // window full / over budget -> mt path
             rk_f16_mark_streamed(ctx, key);
             return -1;
         }
+        w_pow2 = pow2;
     }
 
     // Reused context scratch (see rk_scratch); A16's pad rows are cleared by the packer.
@@ -4513,7 +4683,7 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // driver call diverges from the validated mt call on real inputs. F16-only:
     // a quantized resident weight (ROCKET_QUANT_RESIDENT) has no fp16 src0->data to
     // re-pack from (the dequant buffer was freed after the resident pack).
-    if (getenv("ROCKET_AB") && !ggml_is_quantized(src0->type)) {
+    if (getenv("ROCKET_AB") && !ggml_is_quantized(src0->type) && w_pow2 == 0) {
         std::vector<ggml_fp16_t> Cmt((size_t)Mp * N);
         rocket_matmul_fp16_mt(Mp, (int)K, (int)N,
             reinterpret_cast<const _Float16 *>(A16),
@@ -4561,6 +4731,7 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     }
 #endif // ROCKET_DIAGNOSTICS
 
+    rk_fold_pow2(scales, M, w_pow2);
     rocket_unpack_output(C16, (float *)dst->data, M, N, scales);
     return 0;
 }
@@ -4775,7 +4946,10 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
     // rocket_pack_activations_scratch; C16 and B16 are fully written before they are read.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);   // per-row activation scale
     ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
-    const bool b_is_f16 = (src0->type == GGML_TYPE_F16);
+    // An op declaring an accumulator below F16 takes every weight through the power-of-two
+    // pre-scale, F16 included (see rocket_weight_to_fp16_pow2), so it never reads one zero-copy.
+    const bool prescale = rocket_op_prescale(dst);
+    const bool b_is_f16 = (src0->type == GGML_TYPE_F16) && !prescale;
     ggml_fp16_t * B16 = nullptr;             // used when weights are F32 / BF16 / quantized;
                                              // allocated at the point of use below, so a run
                                              // whose weights are all dequant-cached never
@@ -4799,6 +4973,7 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
             // gated the decodable types, so a false return here is a defensive CPU
             // fallback rather than the expected path.
             const ggml_fp16_t * Bp;
+            int w_pow2 = 0;                       // Bp holds this slice's weight * 2^-w_pow2
             if (b_is_f16) {
                 Bp = (const ggml_fp16_t *)B_src;
             } else {
@@ -4814,9 +4989,13 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                     && ne02 == 1 && ne03 == 1 && src0->op == GGML_OP_NONE;
                 const std::string dqkey = dq_op_ok ? rocket_weight_key(src0) : std::string();
                 auto dqit = dqkey.empty() ? ctx->dq_wcache.end() : ctx->dq_wcache.find(dqkey);
-                if (dqit != ctx->dq_wcache.end() && dqit->second.N == N && dqit->second.K == K) {
+                // A held form decoded without the pre-scale cannot serve an op that needs it;
+                // it is refilled under it, as a stale shape is.
+                if (dqit != ctx->dq_wcache.end() && dqit->second.N == N && dqit->second.K == K
+                    && (!prescale || dqit->second.prescaled)) {
                     ctx->dq_hit_calls++;
-                    Bp = dqit->second.B16.data();
+                    Bp     = dqit->second.B16.data();
+                    w_pow2 = dqit->second.pow2;
                 } else {
                     const bool wprof = rocket_convprof_on();
                     const double wt0 = wprof ? rocket_now_ms() : 0.0;
@@ -4824,6 +5003,7 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                     const bool admit = !dqkey.empty()
                         && ctx->dq_resident_bytes + est <= ctx->dq_cache_budget;
                     ggml_fp16_t * Bdst;
+                    rocket_dq_weight * held = nullptr;
                     if (admit) {
                         // Present-at-a-stale-shape: uncharge and drop before re-filling.
                         rk_cache_evict(ctx->dq_wcache, dqit, ctx->dq_resident_bytes,
@@ -4834,13 +5014,17 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                         ctx->dq_resident_bytes += est;
                         ctx->dq_fill_calls++;
                         Bdst = slot.B16.data();
+                        held = &slot;
                     } else {
                         if (ctx->dq_cache_budget) ctx->dq_stream_calls++;
                         B16 = rk_scratch(ctx->scratch_B16, (size_t)N * K);
                         Bdst = B16;
                     }
-                    const bool ok = rocket_weight_to_fp16(B_src, src0->type, N, K, Bdst);
+                    const bool ok = prescale
+                        ? rocket_weight_to_fp16_pow2(B_src, src0->type, N, K, Bdst, &w_pow2)
+                        : rocket_weight_to_fp16(B_src, src0->type, N, K, Bdst);
                     if (wprof) rocket_convprof_add_dequant(rocket_now_ms() - wt0, (double)N * K);
+                    if (ok && held) { held->pow2 = w_pow2; held->prescaled = prescale; }
                     if (ok) {
                         Bp = Bdst;
                     } else {
@@ -4901,7 +5085,9 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                 continue;
             }
 
-            // C fp16 [M,N] -> dst F32, undoing the per-row activation scale
+            // C fp16 [M,N] -> dst F32, undoing the per-row activation scale and the weight's
+            // pre-scale. `scales` is rewritten by the next slice's pack, so the fold is per slice.
+            rk_fold_pow2(scales, M, w_pow2);
             rocket_unpack_output(C16, (float *)C_dst, M, N, scales);
         }
     }
@@ -6686,6 +6872,60 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
     return &slot;
 }
 
+// Bucket a MUL_MAT_ID's (slot, token) rows by expert id: the CPU reference's matrix_rows, as
+// a counting sort. Pass 1 counts rows per expert into off[x+1], a prefix sum turns the counts
+// into each expert's contiguous span [off[x], off[x+1]), and pass 2 fills slot[] and tok[] in
+// that order. Within an expert, rows keep (token, slot) order.
+//
+// A NEGATIVE id skips its slot, and that slot's dst row is zeroed here: ggml.h's contract is
+// that an id of -1 skips the slot and zeroes the matching row of the result, which is what the
+// CPU backend does. Every negative id is read the same way. The CPU backend asserts on one
+// other than -1, and none of them can index an expert. A skipped row enters no bucket, so the
+// spans total fewer rows than n_used * n_tokens.
+//
+// A DUPLICATE id (one expert chosen by two slots of one token) needs nothing: each (slot,
+// token) is its own row of the bucket with its own dst row, so the expert's GEMM computes both.
+//
+// Returns false on an id at or above n_expert, a malformed graph that supports_op cannot see
+// because ids is data. dst rows already zeroed by then are left so; the graph fails.
+static bool rk_moe_bucket_rows(const ggml_tensor * ids, int64_t n_expert, ggml_tensor * dst,
+                               std::vector<int32_t> & off, std::vector<int32_t> & slot,
+                               std::vector<int32_t> & tok) {
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    auto id_at = [&](int64_t e, int64_t t) {
+        return *(const int32_t *)((const char *)ids->data + t * ids->nb[1] + e * ids->nb[0]);
+    };
+    off.assign((size_t)n_expert + 1, 0);
+    for (int64_t t = 0; t < n_tokens; t++) {
+        for (int64_t e = 0; e < n_used; e++) {
+            const int32_t x = id_at(e, t);
+            if (x < 0) {
+                memset((char *)dst->data + t * dst->nb[2] + e * dst->nb[1], 0,
+                       (size_t)dst->ne[0] * sizeof(float));
+                continue;
+            }
+            if (x >= n_expert) return false;
+            off[(size_t)x + 1]++;
+        }
+    }
+    for (int64_t x = 0; x < n_expert; x++) off[(size_t)x + 1] += off[(size_t)x];
+    const int32_t n_rows = off[(size_t)n_expert];
+    slot.resize((size_t)n_rows);
+    tok.resize((size_t)n_rows);
+    std::vector<int32_t> cur(off.begin(), off.end() - 1);   // per-expert write cursor
+    for (int64_t t = 0; t < n_tokens; t++) {
+        for (int64_t e = 0; e < n_used; e++) {
+            const int32_t x = id_at(e, t);
+            if (x < 0) continue;
+            const int32_t p = cur[(size_t)x]++;
+            slot[(size_t)p] = (int32_t)e;
+            tok[(size_t)p]  = (int32_t)t;
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // MUL_MAT_ID (MoE routed-expert FFN)
 //
@@ -6697,7 +6937,7 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
 //     dst        -> [N, n_expert_used, n_tokens]
 // and, for every (slot e in 0..n_used, token t):
 //     x         = ids[e, t]                          (the selected expert)
-//     dst[:,e,t] = as[:,:,x] @ b[:, e % ne11, t]
+//     dst[:,e,t] = as[:,:,x] @ b[:, e % ne11, t]     (zero when x is negative)
 //
 // The dense MUL_MAT handler can't run this: the weight is selected per row by a
 // runtime index, so the op is n_expert independent small GEMMs whose row counts
@@ -6718,15 +6958,19 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
 //   fp16 (an F16/F32/BF16 expert, an expert that did not fit the resident budget, or
 //   ROCKET_MOE_NATIVE=0). The weight is dequantized to fp16 per micro-batch and run
 //   through the multicore fp16 GEMM -- the original route, kept as the fallback and as the
-//   A/B baseline.
+//   A/B baseline. For an op that declares an accumulator below F16 (llama.cpp does, on every
+//   NVFP4 expert stack) the dequant runs under the power-of-two pre-scale, which bounds every
+//   fp16 intermediate by K; see rocket_weight_to_fp16_pow2. The native route needs nothing
+//   for it: its K-group partials are int32 and their combine is fp32.
 //
 // Faithful to the reference within each route's numeric envelope -- proven by
 // test-rocket-moe (cosine vs the CPU backend, on both routes) and the per-model
 // differential-PPL / greedy-match gates.
 //
 // Returns 0 on success. A failed NPU job degrades that ONE expert (native -> fp16 -> CPU),
-// never aborting the graph; nonzero is returned only on a malformed graph (an id outside
-// [0,n_expert), which supports_op cannot see because ids is data).
+// never aborting the graph; nonzero is returned only on a malformed graph (an id at or above
+// n_expert, which supports_op cannot see because ids is data). A negative id skips its slot;
+// see rk_moe_bucket_rows.
 static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggml_tensor * dst) {
     const ggml_tensor * as  = dst->src[0];   // experts [K, N, n_expert]
     const ggml_tensor * b   = dst->src[1];   // input   [K, ne11, n_tokens]
@@ -6736,38 +6980,17 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
     const int64_t N        = as->ne[1];
     const int64_t n_expert = as->ne[2];
     const int64_t ne11     = b->ne[1];       // b's expert-slot dim (1 broadcasts, or n_used)
-    const int64_t n_used   = ids->ne[0];     // n_expert_used
-    const int64_t n_tokens = ids->ne[1];
     const ggml_type wt     = as->type;
-    const bool  w_is_f16   = (wt == GGML_TYPE_F16);
+    // An op declaring an accumulator below F16 takes the fp16 route's weight through the
+    // power-of-two pre-scale, F16 included, so it never reads an F16 expert zero-copy.
+    const bool  prescale   = rocket_op_prescale(dst);
+    const bool  w_is_f16   = (wt == GGML_TYPE_F16) && !prescale;
 
     // --- bucket (slot,token) rows by expert id (the reference's matrix_rows) ---
-    // Counting sort: pass 1 counts rows per expert into off[e+1]; prefix-sum gives
-    // each expert's contiguous span; pass 2 fills the flat (slot,tok) row lists.
     std::vector<int32_t> & off  = ctx->moe_expert_off;
     std::vector<int32_t> & slot = ctx->moe_row_slot;
     std::vector<int32_t> & tok  = ctx->moe_row_tok;
-    off.assign((size_t)n_expert + 1, 0);
-    const int64_t total_rows = n_used * n_tokens;
-    slot.resize((size_t)total_rows);
-    tok.resize((size_t)total_rows);
-    for (int64_t t = 0; t < n_tokens; t++) {
-        for (int64_t e = 0; e < n_used; e++) {
-            const int32_t x = *(const int32_t *)((const char *)ids->data + t * ids->nb[1] + e * ids->nb[0]);
-            if (x < 0 || x >= n_expert) return 1;   // malformed graph
-            off[x + 1]++;
-        }
-    }
-    for (int64_t e = 0; e < n_expert; e++) off[e + 1] += off[e];
-    std::vector<int32_t> cur(off.begin(), off.end() - 1);   // per-expert write cursor
-    for (int64_t t = 0; t < n_tokens; t++) {
-        for (int64_t e = 0; e < n_used; e++) {
-            const int32_t x = *(const int32_t *)((const char *)ids->data + t * ids->nb[1] + e * ids->nb[0]);
-            const int32_t p = cur[x]++;
-            slot[p] = (int32_t)e;
-            tok[p]  = (int32_t)t;
-        }
-    }
+    if (!rk_moe_bucket_rows(ids, n_expert, dst, off, slot, tok)) return 1;   // malformed graph
 
     const size_t nb_b_slot = b->nb[1];    // stride over b's expert-slot dim
     const size_t nb_b_tok  = b->nb[2];    // stride over b's token dim
@@ -6776,7 +6999,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
     const int    nth       = ctx->n_threads;
 
     // Scatter one expert's [M_e,N] fp16 result (undoing the per-row activation
-    // scale) into each row's dst[:, slot, tok]. Shared by the NPU and fallback paths.
+    // scale, with the weight's pre-scale folded into it) into each row's dst[:, slot, tok].
     auto scatter_fp16 = [&](const ggml_fp16_t * C16, int64_t r0, int64_t M_e) {
         for (int64_t r = 0; r < M_e; r++) {
             float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
@@ -6935,13 +7158,18 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
         ctx->moe_scales.resize((size_t)M_e);
         rocket_pack_activations(ctx->moe_Af32.data(), ctx->moe_A16.data(), M_e, K, ctx->moe_scales.data());
 
-        // expert weight slice [N,K]: F16 zero-copy, else dequant->fp16 (F32/BF16/quant)
+        // expert weight slice [N,K]: F16 zero-copy, else dequant->fp16 (F32/BF16/quant), under
+        // the pre-scale when the op declares an accumulator below F16
         const ggml_fp16_t * Bp;
+        int w_pow2 = 0;                           // Bp holds the expert's weight * 2^-w_pow2
         if (w_is_f16) {
             Bp = (const ggml_fp16_t *)W_src;
         } else {
             ctx->moe_B16.resize((size_t)N * K);
-            if (rocket_weight_to_fp16(W_src, wt, N, K, ctx->moe_B16.data())) {
+            const bool ok = prescale
+                ? rocket_weight_to_fp16_pow2(W_src, wt, N, K, ctx->moe_B16.data(), &w_pow2)
+                : rocket_weight_to_fp16(W_src, wt, N, K, ctx->moe_B16.data());
+            if (ok) {
                 Bp = ctx->moe_B16.data();
             } else {
                 // undecodable weight (supports_op gates the types, so this is defensive):
@@ -6975,6 +7203,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
             scatter_f32(ctx->moe_Cf32.data(), r0, M_e);
             continue;
         }
+        rk_fold_pow2(ctx->moe_scales.data(), M_e, w_pow2);
         scatter_fp16(ctx->moe_C16.data(), r0, M_e);
     }
     ctx->route_ops["moe"]++;   // an expert that fell back counts in n_cpu_fallbacks instead
@@ -7413,13 +7642,39 @@ static int32_t rocket_src1_route_rank(const ggml_tensor * op) {
     return RK_PREC_F16;
 }
 
+// Does this MUL_MAT / MUL_MAT_ID declare an accumulator below F16, so that its fp16 routes take
+// the power-of-two weight pre-scale (rocket_weight_to_fp16_pow2)? Only an op rocket_prec_declines
+// admits reaches compute, so at compute this is an admitted BF16 declaration.
+static bool rocket_op_prescale(const ggml_tensor * op) {
+    const int32_t acc = ggml_get_op_params_i32(op, 0);
+    return acc != RK_PREC_UNDECLARED && acc < RK_PREC_F16;
+}
+
 // Does this MUL_MAT / MUL_MAT_ID declare a precision no route here meets?
 //
-// THE ACCUMULATOR. F32 or BF16 is declined. No matmul route guarantees an fp32 result: the fp16
-// route writes an fp16 C and, with ROCKET_KACC on (its default), sums the K-partials in fp16 on
-// the DPU; the RK3576's W8A8 route writes int8 through a per-column requant; and the bf16, int8
-// and int4 routes, which do write fp32 or int32, fall back to the fp16 route on a decline. An
+// THE ACCUMULATOR. F32 is declined. No matmul route guarantees an fp32 result: the fp16 route
+// writes an fp16 C and, with ROCKET_KACC on (its default), sums the K-partials in fp16 on the
+// DPU; the RK3576's W8A8 route writes int8 through a per-column requant; and the bf16, int8 and
+// int4 routes, which do write fp32 or int32, fall back to the fp16 route on a decline. An
 // accumulator declared F16 is met by all of them.
+//
+// BF16 is met by a ggml-QUANTIZED weight on the RK3588, and declined for every other weight.
+// What BF16 adds over F16 is range: fp16's 11-bit significand is wider than bf16's 8, so an fp16
+// route meets it wherever nothing overflows. Every route a quantized weight can take holds that:
+//   - the native MoE route sums each K-group's partial in int32 and combines them in fp32 on the
+//     host (rocket_matmul_int8_prepacked_gw), with no fp16 step;
+//   - the fp16 routes -- dense streaming, dense resident (ROCKET_QUANT_RESIDENT), and the MoE
+//     fallback for an expert the native route declines or cannot hold -- dequantize under the
+//     power-of-two pre-scale, which keeps the weight below 1 so every fp16 product sum, KACC
+//     partial and output is bounded by K. K is capped at RK_PRESCALE_MAX_K, fp16's largest
+//     finite value, so the bound is a guarantee and not a typical case;
+//   - the CPU fallback computes in f32.
+// A quantized weight never reaches the bf16, int8 or int4 modes or the fused group, which take
+// no pre-scale. An F16, F32 or BF16 weight does reach them, so it stays declined, and so does any
+// weight on the RK3576, whose only route quantizes to int8 through a per-column requant.
+// llama.cpp declares BF16 on every MUL_MAT and MUL_MAT_ID whose weight is NVFP4: the GGUF keeps
+// each tensor's global scale as a separate F32 tensor applied after the matmul, so the raw
+// product runs to fp16's limit and past it.
 //
 // THE ACTIVATION. Declined when the declared rank is above rocket_src1_route_rank. llama.cpp
 // declares F32 for Mistral4's routed-expert down-projection, whose activation "can exceed F16
@@ -7432,8 +7687,14 @@ static int32_t rocket_src1_route_rank(const ggml_tensor * op) {
 // fp16 GEMM. llama.cpp tags the rotation it applies around a QUANTIZED KV cache (-ctk / -ctv
 // with a quantized type) and DeepSeek's lightning indexer; with an F16 cache it builds none.
 static bool rocket_prec_declines(const ggml_tensor * op) {
-    const int32_t acc = ggml_get_op_params_i32(op, 0);
-    if (acc != RK_PREC_UNDECLARED && acc < RK_PREC_F16) return true;
+    if (rocket_op_prescale(op)) {
+        const ggml_tensor * a = op->src[0];
+        const bool met = ggml_get_op_params_i32(op, 0) >= RK_PREC_BF16
+                      && ggml_is_quantized(a->type)
+                      && !rocket_rk3576_selected()
+                      && a->ne[0] <= RK_PRESCALE_MAX_K;
+        if (!met) return true;
+    }
     const int32_t src1 = ggml_get_op_params_i32(op, 3);
     if (src1 != RK_PREC_UNDECLARED && src1 < rocket_src1_route_rank(op)) return true;
     if (op->op == GGML_OP_MUL_MAT

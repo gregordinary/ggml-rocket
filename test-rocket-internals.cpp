@@ -5,8 +5,10 @@
  * device run can see: the FA dump's file handling, the MB-budget parser, the weight cache's
  * identity, the MoE residency ledger across two live backends, the resident-weight budget
  * each residency variable sets at init, the H60 table's one-time
- * build under concurrent first use, the device-route circuit breaker, and the registered
- * sources of weights ggml-cpu repacked.
+ * build under concurrent first use, the device-route circuit breaker, the registered
+ * sources of weights ggml-cpu repacked, the MUL_MAT_ID bucketing of skipped and duplicate
+ * expert ids, and an NVFP4 weight under a BF16 accumulator declaration (the precision rule,
+ * the power-of-two pre-scale of the fp16 routes, and the native MoE route's int8 ingest).
  *
  * It includes ggml-rocket.cpp directly, so every `static` helper is in reach without a test
  * seam in the shipped backend, and links ggml, ggml-cpu and rocketnpu in place of the
@@ -654,6 +656,328 @@ static void test_repacked_sources(void) {
     ggml_free(wctx);
 }
 
+// ---------------------------------------------------------------------------
+// MUL_MAT_ID bucketing. ggml.h: an id of -1 skips the slot and zeroes its row of the result.
+// One expert chosen twice by a token is two rows with two dst rows. An id at or above n_expert
+// is a malformed graph.
+static void test_moe_bucket(void) {
+    printf("-- MUL_MAT_ID bucketing: skipped and duplicate expert ids\n");
+    const int n_used = 4, n_tokens = 5, n_expert = 6, N = 3;
+    ggml_init_params ip = { 4 * ggml_tensor_overhead() + 4096, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    ggml_tensor * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N, n_used, n_tokens);
+    int32_t route[5][4] = {             // [token][slot], the layout of ids
+        {  2,  5,  2, -1 },             // expert 2 in two slots; slot 3 skipped
+        { -1, -1,  0,  1 },
+        {  5,  5,  5,  5 },             // one expert in every slot
+        {  0, -2,  3,  2 },             // a negative id other than -1
+        { -1, -1, -1, -1 },             // the whole token skipped
+    };
+    memcpy(ids->data, route, sizeof route);
+    float * d = (float *)dst->data;
+    for (int i = 0; i < N * n_used * n_tokens; i++) d[i] = 7.0f;
+
+    std::vector<int32_t> off, slot, tok;
+    CHECK(rk_moe_bucket_rows(ids, n_expert, dst, off, slot, tok),
+          "ids holding -1, -2 and duplicates are accepted");
+
+    // The expected buckets: every (slot, token) with a non-negative id, once, in its expert's
+    // span, in (token, slot) order.
+    bool spans = (int)off.size() == n_expert + 1;
+    int  n_rows = 0;
+    for (int x = 0; spans && x < n_expert; x++) {
+        int r = off[(size_t)x];
+        for (int t = 0; t < n_tokens; t++)
+            for (int s = 0; s < n_used; s++) {
+                if (route[t][s] != x) continue;
+                spans = spans && r < off[(size_t)x + 1] && slot[(size_t)r] == s && tok[(size_t)r] == t;
+                r++;
+                n_rows++;
+            }
+        spans = spans && r == off[(size_t)x + 1];
+    }
+    CHECK(spans && off[(size_t)n_expert] == n_rows && n_rows == 12 && (int)slot.size() == n_rows,
+          "each non-negative (slot, token) lands once in its expert's span, skipped ones in none");
+    CHECK(off[3] - off[2] == 3 && slot[(size_t)off[2]] == 0 && slot[(size_t)off[2] + 1] == 2
+              && tok[(size_t)off[2]] == 0 && tok[(size_t)off[2] + 1] == 0,
+          "a duplicated expert holds both of the token's slots as separate rows");
+    CHECK(off[6] - off[5] == 5, "one expert in every slot of a token takes all of them");
+
+    bool zeroed = true, kept = true;
+    for (int t = 0; t < n_tokens; t++)
+        for (int s = 0; s < n_used; s++)
+            for (int n = 0; n < N; n++) {
+                const float v = d[(t * n_used + s) * N + n];
+                if (route[t][s] < 0) zeroed = zeroed && v == 0.0f;
+                else                 kept   = kept   && v == 7.0f;
+            }
+    CHECK(zeroed, "every skipped slot's dst row is zeroed");
+    CHECK(kept, "no routed slot's dst row is touched by the bucketing");
+
+    route[1][1] = n_expert;
+    memcpy(ids->data, route, sizeof route);
+    CHECK(!rk_moe_bucket_rows(ids, n_expert, dst, off, slot, tok),
+          "an id equal to n_expert is a malformed graph");
+    route[1][1] = n_expert - 1;
+    memcpy(ids->data, route, sizeof route);
+    CHECK(rk_moe_bucket_rows(ids, n_expert, dst, off, slot, tok), "an id of n_expert - 1 is not");
+    ggml_free(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// NVFP4 under a BF16 accumulator declaration: the precision rule, the power-of-two pre-scale
+// on the fp16 routes, and the native MoE route's int8 ingest. Host arithmetic only; the
+// device runs of the same routes are test-rocket-matmul's and test-rocket-moe's NVFP4 cases.
+
+// A synthetic NVFP4 slice shaped like Inkling-2-Mini's experts (raw decode RMS ~460, the
+// UE4M3 sub-block scale varying ~5x along a row), quantized by ggml itself. Values are kept
+// under NVFP4's 2688 ceiling so the encode does not clip.
+static std::vector<uint8_t> rk_test_nvfp4(int64_t N, int64_t K, uint32_t seed) {
+    g_lcg = seed;
+    std::vector<float> w((size_t)(N * K));
+    for (int64_t n = 0; n < N; n++)
+        for (int64_t sb = 0; sb < K / 16; sb++) {
+            const float mag = 460.0f * exp2f(2.3f * (0.5f * (rk_test_rand() + 1.0f)) - 1.15f);
+            for (int j = 0; j < 16; j++) {
+                const float g = (rk_test_rand() + rk_test_rand() + rk_test_rand()) * 1.0f;
+                w[(size_t)(n * K + sb * 16 + j)] = fmaxf(-2600.0f, fminf(2600.0f, g * mag));
+            }
+        }
+    std::vector<uint8_t> q((size_t)N * ggml_row_size(GGML_TYPE_NVFP4, K));
+    ggml_quantize_chunk(GGML_TYPE_NVFP4, w.data(), q.data(), 0, N, K, nullptr);
+    return q;
+}
+
+// The fp16 GEMM as an fp16 route forms it: fp16 operands, an fp32 sum within each K-tile, each
+// tile's partial rounded to fp16, and the partials summed in fp16 (the ROCKET_KACC chain).
+static void rk_test_gemm_f16(const ggml_fp16_t * A, const ggml_fp16_t * B, ggml_fp16_t * C,
+                             int64_t M, int64_t N, int64_t K, int64_t kt) {
+    for (int64_t m = 0; m < M; m++)
+        for (int64_t n = 0; n < N; n++) {
+            float acc16 = 0.0f;
+            for (int64_t k0 = 0; k0 < K; k0 += kt) {
+                float part = 0.0f;
+                for (int64_t k = k0; k < k0 + kt && k < K; k++)
+                    part += ggml_fp16_to_fp32(A[m * K + k]) * ggml_fp16_to_fp32(B[n * K + k]);
+                acc16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(
+                            acc16 + ggml_fp16_to_fp32(ggml_fp32_to_fp16(part))));
+            }
+            C[m * N + n] = ggml_fp32_to_fp16(acc16);
+        }
+}
+
+static void test_nvfp4_bf16(void) {
+    printf("-- NVFP4 under a BF16 accumulator declaration\n");
+
+    // The rule, on the ops llama.cpp builds: build_lora_mm / build_lora_mm_id declare BF16 on an
+    // NVFP4 weight. Each op is built with one declaration written into op_params[0].
+    {
+        ggml_init_params ip = { 64 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * c = ggml_init(ip);
+        auto mm = [&](ggml_type wt, int64_t K, int32_t acc) {
+            ggml_tensor * w = ggml_new_tensor_2d(c, wt, K, 128);
+            ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, K, 256);
+            ggml_tensor * o = ggml_mul_mat(c, w, x);
+            ((int32_t *)o->op_params)[0] = acc;
+            return o;
+        };
+        ggml_tensor * as  = ggml_new_tensor_3d(c, GGML_TYPE_NVFP4, 2304, 2304, 8);
+        ggml_tensor * b   = ggml_new_tensor_3d(c, GGML_TYPE_F32, 2304, 1, 64);
+        ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 64);
+        ggml_tensor * id15 = ggml_mul_mat_id(c, as, b, ids);
+        ((int32_t *)id15->op_params)[0] = 15;
+        ggml_tensor * id10 = ggml_mul_mat_id(c, as, b, ids);
+        ((int32_t *)id10->op_params)[0] = 10;
+        const bool rk76 = rocket_rk3576_selected();
+        CHECK(rocket_prec_declines(mm(GGML_TYPE_NVFP4, 2304, 15)) == rk76,
+              rk76 ? "MUL_MAT, NVFP4, acc BF16 -> declined (rk3576)"
+                   : "MUL_MAT, NVFP4, acc BF16 -> met (pre-scaled fp16 routes)");
+        CHECK(rocket_prec_declines(mm(GGML_TYPE_Q4_K, 2304, 15)) == rk76,
+              "MUL_MAT, Q4_K, acc BF16 -> the same rule for any quantized weight");
+        CHECK(rocket_prec_declines(mm(GGML_TYPE_NVFP4, 2304, 10)), "MUL_MAT, NVFP4, acc F32 -> declined");
+        CHECK(rocket_prec_declines(mm(GGML_TYPE_F16, 2304, 15)),
+              "MUL_MAT, F16 weight, acc BF16 -> declined (its routes take no pre-scale)");
+        CHECK(!rocket_prec_declines(mm(GGML_TYPE_NVFP4, 2304, 20)), "MUL_MAT, NVFP4, acc F16 -> met");
+        CHECK(rocket_prec_declines(mm(GGML_TYPE_NVFP4, 65536, 15)),
+              "MUL_MAT, NVFP4, acc BF16, K past fp16's 65504 -> declined (the bound needs K <= 65504)");
+        CHECK(rocket_prec_declines(id15) == rk76,
+              rk76 ? "MUL_MAT_ID, NVFP4, acc BF16 -> declined (rk3576)"
+                   : "MUL_MAT_ID, NVFP4, acc BF16 -> met");
+        CHECK(rocket_prec_declines(id10), "MUL_MAT_ID, NVFP4, acc F32 -> declined");
+        CHECK(rocket_op_prescale(id15) && !rocket_op_prescale(mm(GGML_TYPE_NVFP4, 2304, 20))
+                  && !rocket_op_prescale(mm(GGML_TYPE_NVFP4, 2304, 0)),
+              "the pre-scale engages for a BF16 declaration and for nothing at F16 or undeclared");
+        ggml_free(c);
+    }
+
+    // The native route's K-group on Inkling-2-Mini's expert shapes.
+    for (const int K : { 2304, 1152 }) {
+        const int g = rocket_moe_pick_group(K, 2304);
+        char what[96];
+        snprintf(what, sizeof what, "rocket_moe_pick_group(K=%d, N=2304) = %d, a legal K-group", K, g);
+        CHECK(g >= 32 && g % 32 == 0 && K % g == 0, what);
+    }
+
+    const int64_t N = 64, K = 2304, M = 8, KT = 512;
+    const std::vector<uint8_t> W = rk_test_nvfp4(N, K, 4242u);
+    std::vector<float> Wf((size_t)(N * K));
+    for (int64_t n = 0; n < N; n++)
+        ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(
+            W.data() + (size_t)n * ggml_row_size(GGML_TYPE_NVFP4, K), Wf.data() + n * K, K);
+    double ss = 0.0; float wmax = 0.0f;
+    for (float v : Wf) { ss += (double)v * v; wmax = fmaxf(wmax, fabsf(v)); }
+    printf("  (synthetic NVFP4 slice: raw RMS %.0f, max %.0f)\n", sqrt(ss / (double)Wf.size()), wmax);
+
+    // Activations: row 0 is the sign pattern of weight row 0, the worst case for that output
+    // (sum_k |w|); the rest are noise with an outlier channel.
+    std::vector<float> A = rk_test_rows(M, K, 0);
+    for (int64_t k = 0; k < K; k++) A[(size_t)k] = Wf[(size_t)k] < 0.0f ? -1.0f : 1.0f;
+    std::vector<float> ref((size_t)(M * N));
+    rocket_cpu_matmul_slice(A.data(), W.data(), GGML_TYPE_NVFP4, ref.data(), M, N, K);
+
+    std::vector<ggml_fp16_t> A16((size_t)(M * K));
+    std::vector<float> scales((size_t)M);
+    rocket_pack_activations(A.data(), A16.data(), M, K, scales.data());
+
+    // Unscaled, as the fp16 routes ran before the pre-scale: the control that makes the rest
+    // non-vacuous.
+    std::vector<ggml_fp16_t> Bu((size_t)(N * K)), Cu((size_t)(M * N));
+    CHECK(rocket_weight_to_fp16(W.data(), GGML_TYPE_NVFP4, N, K, Bu.data()), "NVFP4 decodes to fp16");
+    rk_test_gemm_f16(A16.data(), Bu.data(), Cu.data(), M, N, K, KT);
+    long nonfin_u = 0;
+    for (ggml_fp16_t h : Cu) if (!std::isfinite(ggml_fp16_to_fp32(h))) nonfin_u++;
+    char what[128];
+    snprintf(what, sizeof what, "control: the unscaled fp16 GEMM overflows (%ld of %lld outputs)",
+             nonfin_u, (long long)(M * N));
+    CHECK(nonfin_u > 0, what);
+
+    // Pre-scaled.
+    std::vector<ggml_fp16_t> Bs((size_t)(N * K)), Cs((size_t)(M * N));
+    int e = 0;
+    CHECK(rocket_weight_to_fp16_pow2(W.data(), GGML_TYPE_NVFP4, N, K, Bs.data(), &e),
+          "NVFP4 decodes to fp16 under the pre-scale");
+    float bmax = 0.0f;
+    long inexact = 0, compared = 0;
+    for (size_t i = 0; i < Bs.size(); i++) {
+        const float s = ggml_fp16_to_fp32(Bs[i]);
+        bmax = fmaxf(bmax, fabsf(s));
+        const float want = ldexpf(ggml_fp16_to_fp32(Bu[i]), -e);
+        if (fabsf(want) >= ldexpf(1.0f, -14)) {               // fp16-normal after the scale
+            compared++;
+            if (s != want) inexact++;
+        }
+    }
+    snprintf(what, sizeof what, "the slice's max is in [0.5, 1) at 2^-%d (max %.4f)", e, bmax);
+    CHECK(bmax >= 0.5f && bmax < 1.0f, what);
+    snprintf(what, sizeof what, "the pre-scale is exact on every fp16-normal value (%ld of %ld differ)",
+             inexact, compared);
+    CHECK(inexact == 0 && compared > 0, what);
+
+    rk_test_gemm_f16(A16.data(), Bs.data(), Cs.data(), M, N, K, KT);
+    long nonfin_s = 0; float cmax = 0.0f;
+    for (ggml_fp16_t h : Cs) {
+        const float v = ggml_fp16_to_fp32(h);
+        if (!std::isfinite(v)) nonfin_s++;
+        else cmax = fmaxf(cmax, fabsf(v));
+    }
+    snprintf(what, sizeof what, "pre-scaled: every fp16 output finite and under K (max %.1f)", cmax);
+    CHECK(nonfin_s == 0 && cmax < (float)K, what);
+
+    std::vector<float> out((size_t)(M * N));
+    std::vector<float> fs = scales;
+    rk_fold_pow2(fs.data(), M, e);
+    for (int64_t m = 0; m < M; m++) rk_unpack_row(Cs.data() + m * N, out.data() + m * N, N, fs[(size_t)m]);
+    // The fp16 envelope: operands and every K-partial carry 11 significant bits, so an output's
+    // error is a few 2^-11 of its row's sum of |a||b|, not of the output itself. Row 0 is a sum
+    // of |w| and is compared against its own value; the others against the row's largest output.
+    double worst = 0.0;
+    for (int64_t m = 0; m < M; m++) {
+        double rmax = 0.0, emax = 0.0;
+        for (int64_t n = 0; n < N; n++) {
+            rmax = fmax(rmax, fabs((double)ref[(size_t)(m * N + n)]));
+            emax = fmax(emax, fabs((double)out[(size_t)(m * N + n)] - (double)ref[(size_t)(m * N + n)]));
+        }
+        worst = fmax(worst, emax / rmax);
+    }
+    const double cos = rocket_cosine_f32(out.data(), ref.data(), out.size());
+    snprintf(what, sizeof what, "pre-scaled result vs the f32 reference: cosine %.7f, worst row error "
+             "%.2e of the row's largest output", cos, worst);
+    CHECK(cos > 0.99999 && worst < 1e-2, what);
+
+    // The native MoE route: ingest an NVFP4 stack of two experts to int8 at the planner's group,
+    // and run its arithmetic -- int32 K-group partials, fp32 combine -- on the host.
+    const int64_t E = 2;
+    const int group = rocket_moe_pick_group((int)K, (int)N);
+    const int nG = group > 0 ? (int)(K / group) : 0;
+    std::vector<uint8_t> stack;
+    for (int64_t x = 0; x < E; x++) {
+        const std::vector<uint8_t> s = rk_test_nvfp4(N, K, 777u + (uint32_t)x);
+        stack.insert(stack.end(), s.begin(), s.end());
+    }
+    const size_t eb = (size_t)N * ggml_row_size(GGML_TYPE_NVFP4, K);
+    double cos_w = 1.0, cos_c = 1.0;
+    bool ingest_ok = group > 0, finite_c = true;
+    std::vector<int8_t> codes((size_t)(N * K)), qA((size_t)(M * K));
+    std::vector<float>  bsc((size_t)N * nG), asc((size_t)M * nG), wf((size_t)(N * K)), wq((size_t)(N * K));
+    std::vector<float>  cref((size_t)(M * N)), c8((size_t)(M * N));
+    for (int64_t x = 0; ingest_ok && x < E; x++) {
+        const uint8_t * Ws = stack.data() + (size_t)x * eb;
+        ingest_ok = rocket_moe_ingest_int8(Ws, GGML_TYPE_NVFP4, N, K, group, codes.data(), bsc.data());
+        if (!ingest_ok) break;
+        for (int64_t n = 0; n < N; n++) {
+            ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(
+                Ws + (size_t)n * ggml_row_size(GGML_TYPE_NVFP4, K), wf.data() + n * K, K);
+            for (int64_t k = 0; k < K; k++)
+                wq[(size_t)(n * K + k)] = (float)codes[(size_t)(n * K + k)] * bsc[(size_t)(n * nG + k / group)];
+        }
+        cos_w = fmin(cos_w, rocket_cosine_f32(wq.data(), wf.data(), wq.size()));
+
+        rocket_quant_act_int8_grouped(A.data(), qA.data(), M, K, group, asc.data());
+        for (int64_t m = 0; m < M; m++)
+            for (int64_t n = 0; n < N; n++) {
+                float acc = 0.0f;
+                for (int g = 0; g < nG; g++) {
+                    int32_t part = 0;
+                    for (int64_t k = (int64_t)g * group; k < (int64_t)(g + 1) * group; k++)
+                        part += (int32_t)qA[(size_t)(m * K + k)] * (int32_t)codes[(size_t)(n * K + k)];
+                    acc += asc[(size_t)(m * nG + g)] * bsc[(size_t)(n * nG + g)] * (float)part;
+                }
+                c8[(size_t)(m * N + n)] = acc;
+                finite_c = finite_c && std::isfinite(acc);
+            }
+        rocket_cpu_matmul_slice(A.data(), Ws, GGML_TYPE_NVFP4, cref.data(), M, N, K);
+        cos_c = fmin(cos_c, rocket_cosine_f32(c8.data(), cref.data(), c8.size()));
+    }
+    snprintf(what, sizeof what, "NVFP4 int8 ingest at group %d: weight cosine %.6f over %lld experts",
+             group, cos_w, (long long)E);
+    CHECK(ingest_ok && cos_w > 0.9999, what);
+    // The activation's 40x outlier channel costs the other channels of its K-group their int8
+    // resolution, which is what holds this cosine under the weight's; a scale or code applied to
+    // the wrong group or channel reads far below the floor.
+    snprintf(what, sizeof what, "the native route's int32-partial, fp32-combine arithmetic: finite, "
+             "cosine %.6f against the f32 reference", cos_c);
+    CHECK(ingest_ok && finite_c && cos_c > 0.998, what);
+
+    // An all-zero slice keeps a zero exponent, and an F16 slice is scaled exactly too.
+    {
+        std::vector<ggml_fp16_t> z((size_t)(4 * 64), ggml_fp32_to_fp16(0.0f)), zo(z.size());
+        int ez = 99;
+        CHECK(rocket_weight_to_fp16_pow2(z.data(), GGML_TYPE_F16, 4, 64, zo.data(), &ez) && ez == 0
+                  && memcmp(z.data(), zo.data(), z.size() * sizeof(ggml_fp16_t)) == 0,
+              "an all-zero slice: exponent 0, zeros out");
+        std::vector<ggml_fp16_t> h((size_t)(4 * 64)), ho(h.size());
+        for (size_t i = 0; i < h.size(); i++) h[i] = ggml_fp32_to_fp16(rk_test_rand() * 3000.0f);
+        int eh = 0;
+        bool exact = rocket_weight_to_fp16_pow2(h.data(), GGML_TYPE_F16, 4, 64, ho.data(), &eh);
+        for (size_t i = 0; exact && i < h.size(); i++) {
+            const float want = ldexpf(ggml_fp16_to_fp32(h[i]), -eh);
+            if (fabsf(want) >= ldexpf(1.0f, -14)) exact = ggml_fp16_to_fp32(ho[i]) == want;
+        }
+        CHECK(exact && eh == 12, "an F16 slice under 3000: exponent 12, every normal value exact");
+    }
+}
+
 int main(void) {
     test_fadump();
     test_parser();
@@ -666,6 +990,8 @@ int main(void) {
     test_act_memo();
     test_breaker();
     test_repacked_sources();
+    test_moe_bucket();
+    test_nvfp4_bf16();
     printf("%s\n", g_fails ? "FAIL" : "PASS");
     return g_fails ? 1 : 0;
 }

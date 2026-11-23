@@ -211,7 +211,8 @@ else()
     set_tests_properties(test-rocket-fa PROPERTIES SKIP_RETURN_CODE 77)  # no NPU -> SKIP
 
     # MoE MUL_MAT_ID (routed-expert FFN) handler vs the CPU backend: both b-forms,
-    # balanced/imbalanced routing, pad rows, and the F16 / MXFP4 / Q4_K weight paths.
+    # balanced/imbalanced routing, pad rows, skipped (-1) and duplicate expert ids, the
+    # F16 / MXFP4 / Q4_K weight paths, and raw-range NVFP4 under a BF16 accumulator declaration.
     add_executable(test-rocket-moe test-rocket-moe.cpp)
     target_include_directories(test-rocket-moe PRIVATE ${GGML_DIR}/include)
     target_link_libraries(test-rocket-moe PRIVATE ggml-rocket ggml ggml-cpu)
@@ -250,7 +251,8 @@ else()
 
     # Internals gate: the FA dump's file handling, the MB-budget parser, the weight cache's
     # identity, the MoE residency ledger across two live backends, the H60 build under
-    # concurrent first use, and the device-route circuit breaker. It includes ggml-rocket.cpp
+    # concurrent first use, the device-route circuit breaker, the MUL_MAT_ID id bucketing, and
+    # NVFP4's BF16-accumulator rule and power-of-two pre-scale. It includes ggml-rocket.cpp
     # itself (so the static helpers are reachable without a seam in the shipped backend) and
     # links ggml + rocketnpu in place of the backend library. Host-only: no NPU, no skip.
     add_executable(test-rocket-internals test-rocket-internals.cpp)

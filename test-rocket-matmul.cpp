@@ -12,6 +12,12 @@
  * the CPU backend does, so a gate reading only the numbers passes on a device that computed
  * nothing. The plain shapes gate the worst output column's cosine beside the element bar.
  * The RK3576 has none of these routes, so this gate SKIPs there.
+ *
+ * The NVFP4 section runs a weight at its raw decode range under the BF16 accumulator llama.cpp
+ * declares on it, which the fp16 route meets through its power-of-two weight pre-scale. It names
+ * its weight, so ROCKET_QUANT_RESIDENT=1 in the environment moves it onto the resident route
+ * (and the section then asserts that route), and ROCKET_DEQUANT_CACHE_MB onto the held-dequant
+ * form of the streaming one. Run the gate once with each to cover all three.
  */
 #include "ggml-cpu.h"
 #include "ggml-rocket.h"
@@ -20,6 +26,8 @@
 #include <vector>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>       // getenv, atoi: the NVFP4 section reads ROCKET_QUANT_RESIDENT
+#include <cstring>       // strcmp
 
 // Run ng matmuls D[i] = mul_mat(W[i], X) that all SHARE input X, on `backend`.
 // W[i] is F16 [K, Ns[i]], X is F32 [K, M]; fills outs[i] with the [Ns[i]*M] f32
@@ -79,7 +87,8 @@ static bool run_group(ggml_backend_t backend, int K, const int * Ns, int ng, int
 // rounding) in `Wdq` so the caller can form a tight fp16-tolerance golden.
 static bool run_q(ggml_backend_t backend, int K, int N, int M, ggml_type wt,
                   const std::vector<float> & Wf, const std::vector<float> & Xf,
-                  std::vector<float> & out, std::vector<float> & Wdq)
+                  std::vector<float> & out, std::vector<float> & Wdq,
+                  int32_t acc = 0, const char * wname = nullptr)
 {
     ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
@@ -87,7 +96,9 @@ static bool run_q(ggml_backend_t backend, int K, int N, int M, ggml_type wt,
     ggml_tensor * W = ggml_new_tensor_2d(ctx, wt, K, N);            // quantized weights
     ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M); // input
     ggml_set_input(W); ggml_set_input(X);
+    if (wname) ggml_set_name(W, wname);
     ggml_tensor * dst = ggml_mul_mat(ctx, W, X);                    // -> [N, M]
+    if (acc) ((int32_t *)dst->op_params)[0] = acc;                  // the accumulator's slot
     ggml_set_output(dst);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -361,6 +372,60 @@ int main() {
             bool pass = (nbad == 0);
             printf("quant %-4s K=%4d N=%4d M=%4d  max_abs=%.4f max_rel=%.4f nbad=%ld -> %s\n",
                    s.name, s.K, s.N, s.M, max_abs, max_rel, nbad, pass ? "PASS" : "FAIL");
+            if (!pass) fails++;
+        }
+    }
+
+    // NVFP4 at its raw decode range: the weight before the per-tensor global scale a GGUF applies
+    // after the matmul, amplitude ~1800 under NVFP4's 2688 ceiling, at Inkling-2-Mini's K. Input
+    // row 0 is the sign pattern of weight row 0, which puts that output at sum_k |w| (~2e6). The
+    // undeclared op runs first as the control: the fp16 route with no pre-scale must overflow
+    // there, or the declared run proves nothing. On the resident route the control also leaves
+    // an unscaled resident copy behind, which the declared op must re-pack rather than read.
+    {
+        const int K = 2304, N = 128, M = 256;
+        std::vector<float> Wf((size_t)K*N), Xf((size_t)K*M), Wdq, oc, ou;
+        rk_fill(Wf, 606u, 1800.0f);
+        rk_fill(Xf, 707u, 1.0f);
+        for (int k = 0; k < K; k++) Xf[(size_t)k] = Wf[(size_t)k] < 0.0f ? -1.0f : 1.0f;
+        const char * qr = getenv("ROCKET_QUANT_RESIDENT");
+        const bool resident = qr && (strcmp(qr, "auto") == 0 || atoi(qr) > 0);
+        const char * wname = "blk.0.ffn_down.nvfp4.weight";
+
+        long nonfinite_u = -1;
+        if (run_q(rocket, K, N, M, GGML_TYPE_NVFP4, Wf, Xf, ou, Wdq, 0, wname)) {
+            nonfinite_u = 0;
+            for (float v : ou) if (!std::isfinite(v)) nonfinite_u++;
+        }
+        const bool ctl = nonfinite_u > 0;
+        printf("nvfp4 raw, undeclared (control)  %ld non-finite output(s) -> %s%s\n", nonfinite_u,
+               ctl ? "PASS" : "FAIL", ctl ? "" : "  (no overflow: the declared run is vacuous)");
+        if (!ctl) fails++;
+
+        const rk_route_mark mk = rk_route_mark_take(rocket, resident ? "prepacked-q" : nullptr);
+        if (!run_q(rocket, K, N, M, GGML_TYPE_NVFP4, Wf, Xf, oc, Wdq, 15, wname)) { fails++; }
+        else {
+            if (!rk_route_check(rocket, resident ? "prepacked-q" : nullptr, mk, "nvfp4 raw, acc BF16")) fails++;
+            // The golden and the result are both taken at 2^-12, the order of the global scale
+            // the model applies next. Exact on both sides, it puts the element bar's absolute
+            // 0.5 at the scale it was written for.
+            std::vector<float> golden((size_t)N*M), got((size_t)N*M);
+            for (int m = 0; m < M; m++)
+                for (int n = 0; n < N; n++) {
+                    double acc = 0;
+                    for (int k = 0; k < K; k++)
+                        acc += (double)Wdq[(size_t)n*K+k] * (double)Xf[(size_t)m*K+k];
+                    golden[(size_t)m*N+n] = ldexpf((float)acc, -12);
+                    got[(size_t)m*N+n]    = ldexpf(oc[(size_t)m*N+n], -12);
+                }
+            float max_abs, max_rel; long nbad;
+            const double cos = rk_compare(golden, got, &max_abs, &max_rel, &nbad);
+            int wcol = -1;
+            const double wcos = rk_worst_col_cosine(golden, got, M, N, &wcol);
+            const bool pass = nbad == 0 && cos >= 0.9999 && wcos >= 0.999;
+            printf("nvfp4 raw, acc BF16 K=%d N=%d M=%d  cos=%.6f max_abs=%.4f max_rel=%.4f nbad=%ld "
+                   "worst column %d cos=%.6f -> %s\n", K, N, M, cos, max_abs, max_rel, nbad, wcol, wcos,
+                   pass ? "PASS" : "FAIL");
             if (!pass) fails++;
         }
     }
