@@ -426,8 +426,9 @@ ggml 1.0.0, the ggml of llama.cpp v1.0.0, keeps API version 3 but removes three 
 renumbers the ops after them, `MUL_MAT` from 29 to 28. A 1.0.0 host refuses a `.so` built
 against an earlier ggml, and an earlier host refuses a 1.0.0 one. Both log the op-ordinal line
 above, and the cure is to rebuild against the host. The source needs no change: it compiles
-against ggml 1.0.0 with `-DGGML_ROCKET_STRICT_ABI=ON` [host-computed 2026-11-14]. It has not
-been run in a llama.cpp v1.0.0 host.
+against ggml 1.0.0 with `-DGGML_ROCKET_STRICT_ABI=ON`. Built against a llama.cpp host on ggml
+1.0.0, its `ctest` suite passes on the RK3588's NPU [HW sweep 2026-11-22, llama.cpp
+`56eea9e4`].
 
 If the device appears but runs zero matmuls, the backend was built without a working
 `offload_op`. See [Implementation notes](API.md#implementation-notes).

@@ -334,8 +334,8 @@ The README's [Troubleshooting](README.md#rocket-device-not-listed-at-startup) li
 versions it builds against. It builds with `-DGGML_ROCKET_STRICT_ABI=ON` against llama.cpp
 b11539 and whisper.cpp v1.9.5, both at version 3. On both, the NPU's greedy completion and
 transcripts are byte-identical to the CPU's [HW sweep 2026-10-09]. The source also compiles with
-that flag against ggml 1.0.0 (llama.cpp v1.0.0), still version 3 [host-computed 2026-11-14].
-It has not been run there.
+that flag against ggml 1.0.0 (llama.cpp v1.0.0), still version 3. Built against a llama.cpp host
+on ggml 1.0.0, its `ctest` suite passes on the NPU [HW sweep 2026-11-22, llama.cpp `56eea9e4`].
 
 ### Op numbering check
 
