@@ -169,7 +169,7 @@ static int moe_child(const char * moe, const char * budget_mb) {
     int fails = 0;
 
     // K/N are the int8 route's contract (K%32, N%32, K>=64, N>=64) and K picks a legal
-    // quant K-group; n_tokens clears the prefill floor (ROCKET_MOE_MIN_TOKENS, 512).
+    // quant K-group; n_tokens clears the prefill floor (ROCKET_MOE_MIN_TOKENS, 128).
     //
     // These are gpt-oss-20b's REAL expert dimensions, not a token 256x256, because the
     // placement gate now has a per-dispatch WORK floor (M_e * K * N) and a toy shape sits
@@ -223,49 +223,67 @@ static int moe_child(const char * moe, const char * budget_mb) {
         // The shape contract, same int8 k-group/N-group the dense W8A8 route uses.
         CHECK( !moe_supported(dev, 80, EN, NE, NT, GGML_TYPE_Q8_0, "blk.3.ffn_gate_exps.weight"),
                "MoE: K%32!=0 (K=80)             -> CPU" );
-        // THE PER-EXPERT ROW FLOOR, which is an architecture property and not a prompt one.
-        // Both cases below clear the n_tokens gate; what separates them is n_used/n_expert.
-        // gpt-oss's 4-of-32 gives 512 tokens -> 64 rows an expert, at the granule, and it
-        // wins. DeepSeek-V2-Lite's 6-of-64 gives 48 -- under the granule its GEMM is padded
-        // up to -- and it measured 19.09 t/s against 26.04 with the experts on the CPU, a 27%
-        // regression at 100% residency. Declining it is what keeps the default safe on a
-        // model nobody re-benched before flipping the flag.
+        // THREE FLOORS, and each pair below isolates one of them: the declined case clears the
+        // other two, and the accepted case differs from it by one token. The values are the
+        // defaults (ROCKET_MOE_MIN_TOKENS 128, ROCKET_MOE_M_BUCKET 16, ROCKET_MOE_MIN_WORK 30
+        // MMAC); see supports_op for the map they are fitted to.
+        //
+        // The default -ub on the two models the old floors declined or admitted on rows alone.
+        // gpt-oss's 4-of-32 gives 512 tokens 64 rows an expert (531 MMAC a dispatch);
+        // DeepSeek-V2-Lite's 6-of-64 gives 48 (138 MMAC). Both win: 2.55x and 1.52x forced at
+        // pp512 in one micro-batch, steady state, and DeepSeek 1.46x at pp2048 -ub 512
+        // [HW sweep 2026-11-24].
         CHECK( moe_supported(dev, EK, EN, 32, 512, GGML_TYPE_Q8_0,
                              "blk.4.ffn_gate_exps.weight", 4) == !rk76,
-               rk76 ? "MoE: 4-of-32, M_e=64 (at granule) -> CPU (no expert encoder on rk3576)"
-                    : "MoE: 4-of-32, M_e=64 (at granule) -> offload" );
-        CHECK( !moe_supported(dev, DK, DN, 64, 512, GGML_TYPE_Q8_0,
-                              "blk.5.ffn_gate_exps.weight", 6),
-               "MoE: 6-of-64, M_e=48 (under granule) -> CPU (the GEMM would be padding)" );
+               rk76 ? "MoE: 4-of-32, M_e=64, 531 MMAC  -> CPU (no expert encoder on rk3576)"
+                    : "MoE: 4-of-32, M_e=64, 531 MMAC  -> offload" );
+        CHECK( moe_supported(dev, DK, DN, 64, 512, GGML_TYPE_Q8_0,
+                             "blk.5.ffn_gate_exps.weight", 6) == !rk76,
+               rk76 ? "MoE: 6-of-64, M_e=48, 138 MMAC  -> CPU (rk3576)"
+                    : "MoE: 6-of-64, M_e=48, 138 MMAC  -> offload" );
         CHECK( moe_supported(dev, DK, DN, 64, 2048, GGML_TYPE_Q8_0,
                              "blk.6.ffn_gate_exps.weight", 6) == !rk76,
-               rk76 ? "MoE: 6-of-64, M_e=192 at pp2048      -> CPU (rk3576)"
-                    : "MoE: 6-of-64, M_e=192 at pp2048      -> offload (same model, longer prefill)" );
+               rk76 ? "MoE: 6-of-64, M_e=192 at pp2048 -> CPU (rk3576)"
+                    : "MoE: 6-of-64, M_e=192 at pp2048 -> offload" );
 
-        // THE PER-DISPATCH WORK FLOOR, which is the floor the row floor cannot be. These
-        // three cells are the measurement that put it there: the SAME per-expert row count
-        // is a win on one architecture and a loss on the other, because the work a dispatch
-        // carries is M_e * K * N and gpt-oss's expert GEMM is 2.88x DeepSeek-V2-Lite's.
-        // Measured 2026-08-27 (default / experts-on-CPU, 100% resident, 0 streamed):
-        // gpt-oss M_e=96 reads 1.77x, DeepSeek M_e=96 reads 0.94x, DeepSeek M_e=144 1.25x.
-        // A row floor has no value that separates the first two. See supports_op.
-        CHECK( moe_supported(dev, EK, EN, 32, 768, GGML_TYPE_Q8_0,
-                             "blk.7.ffn_gate_exps.weight", 4) == !rk76,
-               rk76 ? "MoE: 4-of-32 M_e=96, 796 MMAC/dispatch -> CPU (rk3576)"
-                    : "MoE: 4-of-32 M_e=96, 796 MMAC/dispatch -> offload" );
-        // M_e=72 is the measured LOSER and the cell that proves a row floor cannot work: it
-        // clears the granule (72 >= 64) and still reads 0.94x over four adjacent pairs, none
-        // above 0.970, while gpt-oss at a LOWER row count (64) reads 1.64x.
-        CHECK( !moe_supported(dev, DK, DN, 64, 768, GGML_TYPE_Q8_0,
-                              "blk.10.ffn_gate_exps.weight", 6),
-               "MoE: 6-of-64 M_e=72, 208 MMAC/dispatch -> CPU (over the granule, under the work floor)" );
-        CHECK( !moe_supported(dev, DK, DN, 64, 1024, GGML_TYPE_Q8_0,
-                              "blk.8.ffn_gate_exps.weight", 6),
-               "MoE: 6-of-64 M_e=96, 277 MMAC/dispatch -> CPU (the boundary cell)" );
-        CHECK( moe_supported(dev, DK, DN, 64, 1536, GGML_TYPE_Q8_0,
-                             "blk.9.ffn_gate_exps.weight", 6) == !rk76,
-               rk76 ? "MoE: 6-of-64 M_e=144, 415 MMAC/dispatch -> CPU (rk3576)"
-                    : "MoE: 6-of-64 M_e=144, 415 MMAC/dispatch -> offload (over the floor)" );
+        // THE TOKEN FLOOR. 4-of-8 at gpt-oss's shape gives 127 tokens 63 rows and 522 MMAC,
+        // over the row and work floors, so only the token floor declines it. 4-of-32 at 128
+        // tokens is M_e 16 and 133 MMAC, where gpt-oss measured 1.68x.
+        CHECK( !moe_supported(dev, EK, EN, NE, 127, GGML_TYPE_Q8_0,
+                              "blk.7.ffn_gate_exps.weight", 4),
+               "MoE: n_tokens=127, M_e=63, 522 MMAC -> CPU (under the token floor)" );
+        CHECK( moe_supported(dev, EK, EN, 32, 128, GGML_TYPE_Q8_0,
+                             "blk.8.ffn_gate_exps.weight", 4) == !rk76,
+               rk76 ? "MoE: n_tokens=128, M_e=16, 133 MMAC -> CPU (rk3576)"
+                    : "MoE: n_tokens=128, M_e=16, 133 MMAC -> offload (at the token floor)" );
+
+        // THE ROW FLOOR, a tile-geometry requirement. 2-of-32 at gpt-oss's shape gives 255
+        // tokens 15 rows and 124 MMAC, over the token and work floors, so only the row floor
+        // declines it; 256 tokens give 16.
+        CHECK( !moe_supported(dev, EK, EN, 32, 255, GGML_TYPE_Q8_0,
+                              "blk.9.ffn_gate_exps.weight", 2),
+               "MoE: 2-of-32 M_e=15, 124 MMAC  -> CPU (under the row floor)" );
+        CHECK( moe_supported(dev, EK, EN, 32, 256, GGML_TYPE_Q8_0,
+                             "blk.10.ffn_gate_exps.weight", 2) == !rk76,
+               rk76 ? "MoE: 2-of-32 M_e=16, 133 MMAC  -> CPU (rk3576)"
+                    : "MoE: 2-of-32 M_e=16, 133 MMAC  -> offload (at the row floor)" );
+
+        // THE PER-DISPATCH WORK FLOOR, the one a row floor cannot be. Qwen3-30B-A3B's 8-of-128
+        // at its 2048x768 expert GEMM: 256 tokens give 16 rows and 25 MMAC, over the row floor,
+        // and measured 1.05x, under the materiality bar; 319 give 19 rows and 29.9 MMAC; 320
+        // give 20 rows and 31.5 MMAC; 512 give 32 rows and 50 MMAC, measured 1.15x. At the
+        // same 16 rows gpt-oss's 2880x2880 GEMM carries 133 MMAC and is accepted above.
+        const int QK = 2048, QN = 768;                   // Qwen3-30B-A3B's expert GEMM
+        CHECK( !moe_supported(dev, QK, QN, 128, 256, GGML_TYPE_Q8_0,
+                              "blk.11.ffn_gate_exps.weight", 8),
+               "MoE: 8-of-128 M_e=16, 25 MMAC  -> CPU (under the work floor)" );
+        CHECK( !moe_supported(dev, QK, QN, 128, 319, GGML_TYPE_Q8_0,
+                              "blk.12.ffn_gate_exps.weight", 8),
+               "MoE: 8-of-128 M_e=19, 29.9 MMAC -> CPU (under the work floor)" );
+        CHECK( moe_supported(dev, QK, QN, 128, 320, GGML_TYPE_Q8_0,
+                             "blk.13.ffn_gate_exps.weight", 8) == !rk76,
+               rk76 ? "MoE: 8-of-128 M_e=20, 31.5 MMAC -> CPU (rk3576)"
+                    : "MoE: 8-of-128 M_e=20, 31.5 MMAC -> offload (over the work floor)" );
         return fails;
     }
     if (moe[0] == '0') {

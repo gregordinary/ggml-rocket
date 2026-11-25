@@ -7,12 +7,17 @@ that expert. The handler then scatters the rows back into the output.
 
 Each comparison names its baseline. The experts-on-CPU baseline is the backend with
 `ROCKET_MOE=0`, which offloads the dense matmuls and leaves the experts on the CPU. The models
-measured are gpt-oss-20b
-and DeepSeek-V2-Lite. Unless a Conditions line says otherwise, a figure here was measured on the
-RK3588 with the NPU at ~816 MHz (the 600 MHz request). Every figure here ran behind a boot loader
-that leaves [SPLL](README.md#terms) unprogrammed.
+measured are gpt-oss-20b, DeepSeek-V2-Lite, Qwen3-30B-A3B and Inkling-2-Mini. Unless a Conditions
+line says otherwise, a figure here was measured on the RK3588 with the NPU at ~816 MHz (the
+600 MHz request). Its boot loader left [SPLL](README.md#terms) unprogrammed.
 
-**Not characterized:** the placement minimums and the MoE ratios with SPLL programmed.
+A figure dated 2026-11-24 was measured with SPLL programmed, CPU governor `performance`, 8
+unpinned threads and llama.cpp b11539. Every configuration ran with `--repack 0`, so the CPU
+backend's expert kernels are unrepacked. It ran on an RK1 at 1028 MHz (the 900 MHz request), unless
+its Conditions line names a second RK1 at 927.5 MHz. Its ratio is the steady state, with the
+one-time [ingest](README.md#terms) excluded.
+
+**Not characterized:** with SPLL programmed, the figures dated before 2026-11-24.
 
 A MoE model's architecture decides whether its experts offload. One model's ratio does not
 transfer to another. The default needs no environment variable. Where the experts offload, add
@@ -53,7 +58,13 @@ bound.
 
 **Conditions:** NPU 928 MHz (the 900 MHz request), CPU governor `performance`, `-t 8`,
 `--repack 0` on the NPU, llama.cpp b11539, three passes with the order rotated
-[HW sweep 2026-11-02].
+[HW sweep 2026-11-02]. These figures predate the boot-loader fix and use the earlier 64-row
+minimum. At `pp2048` and `-ub 512`, the default 16-row minimum measured 1.07-1.09x the 64-row one
+at the same placement [HW sweep 2026-11-24, 927.5 MHz].
+
+With SPLL programmed, the default placement prefills gpt-oss-20b at 2.69-2.71x the experts-on-CPU
+baseline at `pp2048` and `-b 2048 -ub 2048`. It places 63-64 of the 72 stacks
+[HW sweep 2026-11-24].
 
 ### DeepSeek-V2-Lite
 
@@ -76,20 +87,14 @@ unrepacked CPU backend:
 **Conditions:** `Q4_K_M` (15.71 B parameters, ~2.4 B active), `-b 2048 -ub 2048`, t/s
 [HW sweep 2026-07-03].
 
-With the experts on the NPU as well, DeepSeek-V2-Lite loses at `pp512` and gains at `pp2048`:
+With the routed experts on the NPU as well, the default placement prefills DeepSeek-V2-Lite at
+1.48x the experts-on-CPU baseline at `pp2048` and the default `-ub 512`. It places all 78 expert
+stacks and streams none.
 
-| Test | CPU, t/s | NPU, `ROCKET_MOE=0`, t/s | NPU, experts on the NPU, t/s |
-|---|---:|---:|---:|
-| `pp512` | 19.54 | 26.04 | 19.09 (0.73x) |
-| `pp2048` | 18.50 | 21.63 | 27.9 (1.29x) |
+**Conditions:** the second RK1 at 927.5 MHz [HW sweep 2026-11-24].
 
-**Conditions:** governor `performance` [HW sweep 2026-08-27]. Ratios are against
-`ROCKET_MOE=0`.
-
-The `pp512` loss is 27% at 100% residency, so the residency report does not show it.
-DeepSeek-V2-Lite routes 6 of 64 experts, so 512 tokens give each one ~48 rows, below the 64-row
-minimum bucket its GEMM is padded to. The default placement therefore declines the routed experts
-at `pp512`, where it measures 25.9 t/s, the experts-on-CPU figure, and offloads them at `pp2048`.
+At `-b 2048 -ub 2048` the routed experts on the NPU measure 1.69-1.72x the experts-on-CPU baseline
+at `pp2048` [HW sweep 2026-11-24].
 
 At `-c 2048`, where `M_e` is 192, the routed experts on the NPU change perplexity by −0.12% ±
 0.10% against `ROCKET_MOE=0` [HW sweep 2026-08-27]. That difference is within two standard
@@ -101,18 +106,42 @@ With the default placement and every routed expert resident, DeepSeek-V2-Lite pr
 t/s at `pp2048` [HW sweep 2026-11-01]. Against the CPU backend with llama.cpp's weight repack on,
 under gpt-oss-20b's conditions above, the speedup is 1.83x.
 
+### Qwen3-30B-A3B
+
+Qwen3-30B-A3B routes 8 of 128 experts of 2048×768. With the default placement it prefills at
+1.14-1.16x the experts-on-CPU baseline at `pp2048` and the default `-ub 512`. At
+`-b 2048 -ub 2048` its offloaded experts measure 1.22-1.24x. The pre-flight places 80 of its 144
+stacks, bound by RAM, and streams none. `ROCKET_MOE=1`, which also streams the experts past the
+budget, measures 1.08x at `-ub 2048` with 61% of the experts resident.
+
+**Conditions:** `Q4_K_M`, the second RK1 at 927.5 MHz [HW sweep 2026-11-24].
+
+### Inkling-2-Mini
+
+Inkling-2-Mini routes 8 of 128 experts, NVFP4 in 20 of its 24 layers and `Q8_0` in the other 4.
+With the default placement it prefills at 1.50-1.53x the experts-on-CPU baseline at `pp2048` and
+the default `-ub 512`. The pre-flight places 32 of its 48 stacks, bound by RAM, and streams none.
+The ingest takes 26.5-27.1 s, which the offload repays after ~540-640 tokens of prefill
+[host-computed].
+
+**Conditions:** `UD-Q4_K_XL`, llama.cpp `56eea9e4` (ggml 1.0.0), `ROCKET_QUANT_RESIDENT=auto`,
+`taskset 0xf0 -t 4` [HW sweep 2026-11-24].
+
 ## Settings
 
 ### Micro-batch size
 
-Run a model whose experts offload at `-b 2048 -ub 2048`. At `pp2048`, it measures 1.254x the
-default `-ub` on gpt-oss-20b and 1.323x on DeepSeek-V2-Lite [HW sweep 2026-08-29]. A smaller
-micro-batch gives each expert fewer rows: 64 at `-ub 512` against 256 at `-ub 2048` on
-gpt-oss-20b. The fixed cost of each dispatch stays the same. The dense quantized weights are
-also dequantized on every micro-batch.
+Run a model whose experts offload at `-b 2048 -ub 2048`. A smaller micro-batch gives each expert
+fewer rows: 64 at `-ub 512` against 256 at `-ub 2048` on gpt-oss-20b. The fixed cost of each
+dispatch stays the same. On every model measured, the offload gains more over the experts-on-CPU
+baseline at four times the rows, as [Size minimums](#size-minimums) shows. The dense quantized
+weights are also dequantized on every micro-batch. The current minimums offload the experts of all four models measured at the
+default `-ub` as well.
 
-Keep the default `-ub` for a model whose experts stay on the CPU. The backend declines
-Qwen3-30B-A3B's experts, and `-ub 2048` measures 0.908x the default there. The pre-flight's
+**Not characterized:** `-ub 2048` against the default `-ub` under the current minimums.
+
+Keep the default `-ub` for a model whose experts stay on the CPU. With Qwen3-30B-A3B's experts on
+the CPU, `-ub 2048` measured 0.908x the default `-ub` [HW sweep 2026-08-30]. The pre-flight's
 startup line says which stacks the backend placed.
 
 ### Worker count
@@ -150,8 +179,8 @@ An expert reaches the NPU by one of two [routes](README.md#terms), and only the
 ### The `ROCKET_MOE` setting
 
 `ROCKET_MOE` selects which `MUL_MAT_ID` ops the backend [claims](README.md#terms). In every
-state, a micro-batch below `ROCKET_MOE_MIN_TOKENS` (512 tokens) stays on the CPU, which keeps
-decode and short prefills there.
+state, a micro-batch below `ROCKET_MOE_MIN_TOKENS` (128 tokens) stays on the CPU, which keeps
+decode and the shortest prompts there.
 
 | `ROCKET_MOE` | Placement |
 |---|---|
@@ -183,53 +212,92 @@ warns at teardown.
 ### Size minimums
 
 Residency alone does not make the offload faster. The rows an expert receives,
-`M_e = n_tokens · n_used / n_expert`, depend on the architecture's routing. gpt-oss routes 4 of 32
-experts, so 512 tokens give each expert ~64 rows. DeepSeek-V2-Lite routes 6 of 64, so the same 512
-tokens give ~48. The default placement applies two minimums to each expert GEMM:
+`M_e = n_tokens · n_used / n_expert`, depend on the architecture's routing, and the work of its GEMM
+depends on the expert's shape as well. The default placement claims an expert op only where it
+meets three minimums:
 
-- The bucket minimum, `ROCKET_MOE_M_BUCKET` (64 rows). The backend rounds `M_e` up onto a ladder
-  of buckets, 64, 96, 128, 192, 256 and on, and computes the pad rows in full. An expert GEMM below
-  the smallest bucket is mostly padding.
-- The [work per dispatch](README.md#terms), `ROCKET_MOE_MIN_WORK` (340 million MACs). Each
+- The token minimum, `ROCKET_MOE_MIN_TOKENS` (128 tokens in the micro-batch). It applies under
+  every `ROCKET_MOE` value, and it decides which prompt takes the ingest, as
+  [Expert ingest](#expert-ingest) describes.
+- The bucket minimum, `ROCKET_MOE_M_BUCKET` (16 rows). The backend rounds `M_e` up onto a ladder
+  of buckets, 16, 24, 32, 48, 64 and on, and computes the pad rows in full.
+- The [work per dispatch](README.md#terms), `ROCKET_MOE_MIN_WORK` (30 million MACs). Each
   dispatch has a fixed cost in gather, activation quantization, submit, fence and scatter. The
   point where the offload gains is therefore a threshold on the work it does.
 
-The ladder steps twice per octave, so padding is at most ~33% of `M_e` and ~15% on average. A
-model uses ~15 distinct row counts. `librocketnpu` keeps scratch for 32 `(M,K,N,group)` shapes per
-context and reallocates the least recently used one past that.
+The architecture decides which minimum binds:
 
-The row count alone cannot separate the two models, because their expert GEMMs differ in size:
+| Model | Experts routed | Expert GEMM, `K`×`N` | Minimum that binds | Offloads from, tokens in a micro-batch |
+|---|---|---|---|---:|
+| gpt-oss-20b | 4 of 32 | 2880×2880 | Token and bucket, together | 128 |
+| DeepSeek-V2-Lite | 6 of 64 | 2048×1408 | Bucket | 171 |
+| Inkling-2-Mini | 8 of 128 | 2304×2304 and 1152×2304 | Bucket | 256 |
+| Qwen3-30B-A3B | 8 of 128 | 2048×768 | Work | 320 |
 
-| `M_e` | 64 | 72 | 96 | 128 | 144 | 192 | 256 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-oss (2880×2880) | 1.64x | n/a | 1.77x | 1.91x | n/a | 2.05x | 2.08x |
-| DeepSeek (2048×1408) | n/a | 0.948x | 1.049x | n/a | 1.225x | 1.313x | n/a |
+The row count alone cannot separate the architectures, because their expert GEMMs differ in size.
+The work per dispatch does:
 
-**Conditions:** clock pinned, governor `performance`, `-p 512` to `-p 2048`, every expert resident.
-Ratios are the default placement against the experts-on-CPU baseline [HW sweep 2026-08-27].
+| Work per dispatch, million MACs | DeepSeek-V2-Lite | gpt-oss-20b | Qwen3-30B-A3B |
+|---|---|---|---|
+| 17 | 1.01x (`M_e` 6) | n/a | n/a |
+| 25 | n/a | n/a | 1.05x (`M_e` 16) |
+| 33-35 | 1.19x (`M_e` 12) | 1.16x (`M_e` 4) | n/a |
+| 50 | n/a | n/a | 1.15x (`M_e` 32) |
+| 66-69 | 1.27x (`M_e` 24) | 1.36x (`M_e` 8) | n/a |
+| 133-138 | 1.52x (`M_e` 48) | 1.68x (`M_e` 16) | n/a |
+| 201-208 | 1.77x (`M_e` 72) | n/a | 1.22x (`M_e` 128) |
+| 531-554 | 1.71x (`M_e` 192) | 2.55x (`M_e` 64) | n/a |
 
-gpt-oss-20b gains 1.64x at `M_e` = 64, while DeepSeek-V2-Lite loses 5% at 72. DeepSeek-V2-Lite's
-expert GEMM is 2.88x smaller than gpt-oss's at the same row count. Sorted by work per dispatch, the two
-architectures' configurations separate with no overlap.
+**Conditions:** offloaded experts against the experts-on-CPU baseline, every placed stack whole and
+resident [HW sweep 2026-11-24]. DeepSeek-V2-Lite and gpt-oss-20b ran `-b 2048 -ub 2048` with a
+prompt of one micro-batch, with the minimums lowered so that every point offloads. Qwen3-30B-A3B
+ran `pp2048` on the second RK1, with 80 of its 144 stacks placed and `-ub` setting `M_e`.
 
-The architecture decides which minimum applies. On gpt-oss-20b the bucket minimum always decides,
-because the work minimum there sits at `M_e` = 41. On DeepSeek-V2-Lite the work minimum decides,
-and it admits from `M_e` >= 118, past ~1250 tokens in a micro-batch. The default of 340 is the
-geometric midpoint between two measured DeepSeek-V2-Lite shapes, 1.049x at 277 million MACs and
-1.22x at 415 million.
+At 16 rows an expert, gpt-oss-20b measures 1.68x and Qwen3-30B-A3B 1.05x. The offload passes 1.15x
+at 4 rows or fewer on gpt-oss-20b and at 16-32 rows on Qwen3-30B-A3B. No row minimum therefore
+serves all three. In work per dispatch the same crossings fall at 33 million MACs or fewer on
+gpt-oss-20b, 17-35 on DeepSeek-V2-Lite and 25-50 on Qwen3-30B-A3B. The ratio at one work per
+dispatch still depends on the CPU kernel the offload replaces and on residency. At 531-554 million MACs, gpt-oss-20b's MXFP4 experts measure 2.55x and
+DeepSeek-V2-Lite's `Q4_K` experts 1.71x.
 
-**Not characterized:** an architecture whose work per dispatch falls between 277 and 415 million
-MACs.
+**Not characterized:** Qwen3-30B-A3B at 320-511 tokens in a micro-batch, 31-49 million MACs,
+which the default claims.
 
-Qwen3-30B-A3B, a third architecture, routes 8 of 128 experts of 2048×768. At `-ub 2048` its `M_e`
-is 128 and its work 201 million MACs, so the bucket minimum accepts it and the work minimum
-declines it. The default measures 1.000x its own `ROCKET_MOE=0` configuration and ingests nothing.
-`ROCKET_MOE=1` measures 0.800x [HW sweep 2026-08-30].
+The work minimum sits above the point where the offload first gains, because the backend runs the
+one-time [ingest](README.md#terms) only for a claimed op. An offload `r` times as fast as the
+baseline saves `1 − 1/r` of prefill time. It repays the ingest only after enough prefill at its
+micro-batch size:
 
-The work minimum sits above a 1.00x offload because of the [ingest](README.md#terms): ~18 s per
-`llama_context` on DeepSeek-V2-Lite and ~21 s on gpt-oss-20b. An offload `r` times as fast as the
-baseline saves `1 − 1/r` of prefill time. It therefore repays the ingest after ~7700 tokens of
-prefill at 1.05x, ~2300 at 1.22x and ~1100 at 1.64x [host-computed].
+| Model | `-ub` | Work per dispatch, million MACs | Prefill against the experts-on-CPU baseline | Ingest, s | Prefill to repay the ingest, tokens |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-30B-A3B | 256 | 25 | 1.04-1.06x | 24.6-25.5 | ~9400 |
+| Qwen3-30B-A3B | 512 | 50 | 1.14-1.16x | 24.7-24.8 | ~3400 |
+| DeepSeek-V2-Lite | 512 | 138 | 1.48x | 15.0 | ~1100 |
+| gpt-oss-20b | 256 | 265 | 2.14-2.18x | 19.7-19.8 | ~520 |
+
+**Conditions:** `pp2048` on the second RK1, with the placement the current minimums give, and
+`ROCKET_MOE_MIN_WORK=24` for the first row [HW sweep 2026-11-24]. Each prefill count is the ingest
+divided by the time the offload saves per prompt token [host-computed].
+
+The default of 30 million MACs claims every configuration that repays its ingest within ~3400
+tokens. It declines Qwen3-30B-A3B at 256-319 tokens in a micro-batch, which needs ~9400.
+`ROCKET_MOE_MIN_WORK=24` claims that configuration as well. The next configurations measured above
+it, gpt-oss-20b and DeepSeek-V2-Lite at 33-35 million MACs, repay the ingest in ~1500-2000 tokens
+[host-computed].
+
+The ladder steps twice per octave, so padding is at most ~33% of `M_e` and ~15% on average. An
+expert's rows never exceed the micro-batch, so at the default bucket minimum `-ub 512` reaches 11
+buckets and `-ub 2048` reaches 15. `librocketnpu` keeps scratch for 32 `(M,K,N,group)` shapes per
+context and reallocates the least recently used one past that. A model whose experts have two
+shapes, `ffn_gate_exps` and `ffn_up_exps` against `ffn_down_exps`, therefore uses at most 22 at
+`-ub 512` and 30 at `-ub 2048`.
+
+The backend logs `[moe-int8] 33 distinct (M,K,N) scratch slots` once, when the experts reach a
+33rd shape and the library starts to reallocate. With `ROCKET_INT8_RESIDENT=1` the dense int8
+weights share the table, and the warning comes at the 28th shape instead. If it prints, raise
+`ROCKET_MOE_M_BUCKET` to 64, which drops the four lowest buckets. On Qwen3-30B-A3B and
+Inkling-2-Mini at `-ub 2048`, some expert receives more than 1536 of a micro-batch's 2048 rows.
+Both models therefore pass 28 shapes and stay within 32 [HW sweep 2026-11-24].
 
 ### Partial residency
 
@@ -325,8 +393,12 @@ budget shows it. Size the budget for such a model through the charge factor:
 On this board that is `1.610 × (31.7 − 17.3 − 1.2 GB)` = 21.3 GB, on the measured plateau, with the
 headroom term chosen to match it.
 
+With SPLL programmed, `auto` places 80 stacks and measures 1.19-1.21x the experts-on-CPU baseline
+at `pp4096` and `-ub 4096` [HW sweep 2026-11-24, second RK1].
+
 **Not characterized:** the GGUF size, between gpt-oss-20b's and Qwen3-30B-A3B's, at which raising
-the budget turns from a gain into a loss.
+the budget turns from a gain into a loss. With SPLL programmed, the budgets other than `auto`, and
+so whether `auto` still sits past the plateau.
 
 ### Charging the whole mapping
 
@@ -387,19 +459,31 @@ them at teardown.
 
 ### Expert ingest
 
-The backend converts and packs the experts once per `llama_context`, lazily, inside the first
-prefill:
+The backend converts and packs the experts once per `llama_context`, lazily. Each expert converts
+on the first micro-batch that routes to it, so the first prompt the backend offloads takes most of
+the ingest:
 
-| Model | Experts | Conversion to int8 | NPU buffer pack | Total |
-|---|---:|---:|---:|---:|
-| gpt-oss-20b | ~1575 | 11.2-11.8 s | 9.4-9.9 s | ~21 s, 13 ms each |
-| DeepSeek-V2-Lite | 4746 | 6.4-6.6 s | 11.7-11.8 s | ~18 s |
+| Model | Experts | Conversion to int8, s | NPU buffer pack, s | Total, s | Per expert, ms |
+|---|---:|---:|---:|---:|---:|
+| DeepSeek-V2-Lite | 4746-4782 | 4.6-5.0 | 9.4-10.1 | 14.0-15.1 | 2.9-3.2 |
+| gpt-oss-20b | 1668-1741 | 9.4-10.0 | 8.7-9.1 | 18.1-19.1 | 10.8-11.0 |
+| Qwen3-30B-A3B | 9027 | 11.5-12.8 | 12.3-12.8 | 24.1-25.5 | 2.7-2.8 |
 
-**Conditions:** governor `ondemand`, `-b 2048 -ub 2048` [HW sweep 2026-10-09].
+**Conditions:** `-b 2048 -ub 2048`, `pp512` to `pp2048` [HW sweep 2026-11-24]. Qwen3-30B-A3B on
+the second RK1 at `pp2048`, with 80 of its 144 stacks placed.
 
-The pack runs at ~1.3 GB/s, so its time grows with the bytes held resident. With
-`ROCKET_LOG_STDERR=1`, the backend prints an `[moe-int8] ingesting experts` line every 256 experts,
-so the ingest does not look like a hang.
+The total grows with the experts the prompts route to, and the pack's time with the bytes held
+resident. With `ROCKET_LOG_STDERR=1`, the backend prints an `[moe-int8] ingesting experts` line
+every 256 experts, so the ingest does not look like a hang.
+
+`ROCKET_MOE_MIN_TOKENS` decides which prompt takes the ingest. At the default of 128 tokens, a
+first prompt of 128-511 tokens offloads wherever the other minimums admit its micro-batch. That
+prompt then takes most of the ingest, which is 14-27 s in full on the four models measured.
+
+The default lets those prompts offload their experts. To keep the ingest off a short first prompt,
+set `ROCKET_MOE_MIN_TOKENS=512` in place of the default. Every micro-batch under 512 tokens then
+runs its experts on the CPU, which includes every run at a smaller `-ub`. Decode stays on the CPU
+either way.
 
 `llama-bench` builds a fresh `llama_context` for each test row, so it runs the ingest once per row,
 and its prefill figure includes part of it. Its warm-up ingests every expert it routes to, and an

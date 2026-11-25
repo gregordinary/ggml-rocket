@@ -992,12 +992,17 @@ static int rocket_moe_mode(void) {
 
 // Minimum n_tokens (the micro-batch's token count) for a MUL_MAT_ID op to offload at all,
 // in every ROCKET_MOE state. A MoE op's per-expert row count is M_e ~= n_tokens * n_expert_used /
-// n_expert, so n_tokens is the direct handle on the per-expert GEMM size; the default
-// 512 keeps decode and tiny ubatches on the CPU. Tunable via ROCKET_MOE_MIN_TOKENS;
-// never below rocket_min_m().
+// n_expert, so n_tokens is a handle on the per-expert GEMM size, but not the one AUTO places on:
+// the row and work floors in supports_op do that per architecture. What this floor decides is
+// WHEN THE ONE-TIME EXPERT INGEST IS PAID, because the first micro-batch the gate admits is the one
+// that ingests. The default, 128, lets a 128-511 token prompt use the NPU and so charges that
+// prompt the ingest: 14-26 s on DeepSeek-V2-Lite, gpt-oss-20b and Qwen3-30B-A3B [HW sweep
+// 2026-11-24, RK1, SPLL programmed]. ROCKET_MOE_MIN_TOKENS=512 keeps the ingest off short first
+// prompts, at the cost of running them, and every -ub under 512, with the experts on the CPU.
+// Decode (n_tokens 1) stays on the CPU either way. Never below rocket_min_m().
 static int rocket_moe_min_tokens(void) {
     static const int m = [] {
-        const int x = rocket_knob_int("ROCKET_MOE_MIN_TOKENS", 512);
+        const int x = rocket_knob_int("ROCKET_MOE_MIN_TOKENS", 128);
         const int base = rocket_min_m();
         return x < base ? base : x;
     }();
@@ -1027,7 +1032,7 @@ static int rocket_moe_group_env(void) {
 }
 
 // ROCKET_MOE_M_BUCKET: the FLOOR of the bucket ladder the ragged per-expert row count is rounded
-// up onto (default 64 rows). See rocket_moe_bucket_m for why bucketing is mandatory rather than a
+// up onto (default 16 rows). See rocket_moe_bucket_m for why bucketing is mandatory rather than a
 // tuning knob, and for the ladder itself. Rounded up to a power of two: the ladder puts its
 // intermediate rung at 1.5x each power, so a power-of-two floor is what keeps every rung on the
 // M%4 rule of librocketnpu's resident int8 planner (a library rule; the silicon computes any M).
@@ -1036,7 +1041,7 @@ static int rocket_moe_group_env(void) {
 // time, so an uncached getenv would sit on a path the scheduler walks every micro-batch.
 static int rocket_moe_m_bucket_env(void) {
     static const int p = [] () -> int {
-        int g = rocket_knob_int("ROCKET_MOE_M_BUCKET", 64);
+        int g = rocket_knob_int("ROCKET_MOE_M_BUCKET", 16);
         if (g < 4) g = 4;
         int q = 4;
         while (q < g && q < (1 << 20)) q <<= 1;
@@ -1054,7 +1059,7 @@ static int rocket_moe_m_bucket_env(void) {
 // Cached like the rest -- the gate reads it per MoE node per graph split.
 static int rocket_moe_min_work_mmac(void) {
     static const int w = [] () -> int {
-        int v = rocket_knob_int("ROCKET_MOE_MIN_WORK", 340);
+        int v = rocket_knob_int("ROCKET_MOE_MIN_WORK", 30);
         if (v < 0) v = 0;                    // 0 disables the floor
         return v;
     }();
@@ -6613,16 +6618,21 @@ static void rk_moe_preflight_set_workers(int n_workers) {
 //    reads as "the win didn't materialize", not as a bug.
 //
 // M_e is rounded up to a rung of a FIXED ladder with two steps per octave, starting at the
-// granule (default 64):
+// granule (default 16):
 //
-//     64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, ...
+//     16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, ...
 //
 // Two properties, and both are the whole point:
 //
-//   BOUNDED BY CONSTRUCTION. Two rungs per octave means every M a router can produce
-//   (M_e <= n_tokens * n_expert_used, so a few thousand at most) lands on one of ~15 values.
-//   With room for a couple of distinct (K,N) expert shapes that stays comfortably inside the
-//   driver's 32-slot table -- and it is bounded with no state that can be got wrong.
+//   BOUNDED BY CONSTRUCTION. An expert's rows never exceed the micro-batch (a token routes to
+//   an expert at most once), so at the default floor -ub 512 reaches 11 rungs and -ub 2048 15.
+//   A model with two expert shapes (gate/up and down) therefore asks for at most 22 slots at
+//   -ub 512 and 30 at -ub 2048: inside the driver's 32-slot table, and bounded with no state
+//   that can be got wrong. Past -ub 2048 a two-shape model can exceed the table. Both
+//   128-expert models measured reach 29-30 at -ub 2048 under llama-bench's prompt
+//   (Qwen3-30B-A3B and Inkling-2-Mini: some expert receives more than 1536 of a micro-batch's
+//   2048 rows), and the library recycled no slot in either run [HW sweep 2026-11-24, RK1].
+//   ROCKET_MOE_M_BUCKET=64 drops the four lowest rungs.
 //
 //   PADDING IS CAPPED. A rung is at most 1.5x the one below, so a bucket never exceeds M by
 //   more than ~33%, and is ~15% over on average. Pad rows quantize to zero and contribute
@@ -6664,15 +6674,23 @@ static int rocket_moe_bucket_m(ggml_backend_rocket_context * ctx, int M, int K, 
     // library recycles the least recently used slot (rocket_slot_get), so shapes that cycle
     // through more than 32 slots free and re-allocate scratch BOs on every miss, and an
     // allocation that fails (rki_ctx_scratch returns NULL) degrades that expert to fp16. Both
-    // read as "the win didn't materialize" rather than as a fault. Shapes past 2^21 cannot be packed into the
-    // key; they are far outside any real model, so skip the accounting rather than mis-key it.
+    // read as "the win didn't materialize" rather than as a fault. The table belongs to i8_dev,
+    // which only these experts use unless ROCKET_INT8_RESIDENT also puts dense int8 weights in
+    // it, and this count does not see those shapes. So the warning fires on the 33rd shape,
+    // where recycling starts, and at 28 when the dense path shares the table; either way on
+    // the one insert that adds that shape. Shapes past 2^21 cannot be packed into the key;
+    // they are far outside any real model, so skip the accounting rather than mis-key it.
     if (K < (1 << 21) && N < (1 << 21)) {
-        ctx->moe_slots.insert(rk_moe_slot_key(Mb, K, N));
-        if (ctx->moe_slots.size() == 28)
-            GGML_LOG_WARN("[moe-int8] %zu distinct (M,K,N) scratch slots, near librocketnpu's 32 "
-                          "-- past them it recycles the least recently used, re-allocating "
-                          "scratch on every miss. Raise ROCKET_MOE_M_BUCKET to collapse them.\n",
-                          ctx->moe_slots.size());
+        const bool   added = ctx->moe_slots.insert(rk_moe_slot_key(Mb, K, N)).second;
+        const size_t n     = ctx->moe_slots.size();
+        if (added && (n == 28 || n == 33)) {
+            const bool shared = rocket_knob_int("ROCKET_INT8_RESIDENT", 0) > 0;
+            if (n == (shared ? 28u : 33u))
+                GGML_LOG_WARN("[moe-int8] %zu distinct (M,K,N) scratch slots%s: past librocketnpu's "
+                              "32 it recycles the least recently used, re-allocating scratch on "
+                              "every miss. Raise ROCKET_MOE_M_BUCKET to collapse them.\n", n,
+                              shared ? ", sharing the table with ROCKET_INT8_RESIDENT's weights" : "");
+        }
     }
     return Mb;
 }
@@ -7884,50 +7902,54 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // while K * N is held constant. It is not: gpt-oss's expert GEMM is 2880x2880 and
             // DeepSeek-V2-Lite's is 2048x1408, 2.88x smaller at the SAME row count.
             //
-            // A row floor alone therefore cannot be right, and this is measured rather than
-            // argued. Mapping M_e -> (default / experts-on-CPU) over -p 512..2048 on both
-            // models, 100% resident and 0 streamed throughout [HW sweep 2026-08-27, RK1,
-            // 600 MHz pinned, governor performance]:
+            // A row floor alone therefore cannot be right, and the map shows it. Each cell is
+            // offloaded / experts-on-CPU in steady state (the one-time ingest excluded): on
+            // DeepSeek and gpt-oss one micro-batch of the prompt that gives that M_e, at -ub 2048;
+            // on Qwen3 pp2048 at -ub 256, 512 and 2048. Every placed stack is whole and resident,
+            // nothing streamed [HW sweep
+            // 2026-11-24, RK1, SPLL programmed, governor performance; DeepSeek and gpt-oss on the
+            // 1028 MHz part, Qwen3 on the 927.5 MHz part with 80 of its 144 stacks placed
+            // (RAM-bound) and the rest on the CPU]:
             //
-            //     DeepSeek  M_e= 72  0.94x     gpt-oss  M_e= 64  1.64x
-            //               M_e= 96  1.03-1.06x         M_e= 96  1.77x
-            //               M_e=144  1.22x              M_e=128  1.91x
-            //               M_e=192  1.31x              M_e=192  2.05x
+            //     MMAC a dispatch   DeepSeek-V2-Lite   gpt-oss-20b     Qwen3-30B-A3B
+            //          17           1.01x (M_e   6)
+            //          25                                              1.05x (M_e  16)
+            //       33-35           1.19x (M_e  12)    1.16x (M_e  4)
+            //          50                                              1.15x (M_e  32)
+            //       66-69           1.27x (M_e  24)    1.36x (M_e  8)
+            //     133-138           1.52x (M_e  48)    1.68x (M_e 16)
+            //     201-208           1.77x (M_e  72)                    1.22x (M_e 128)
+            //     531-554           1.71x (M_e 192)    2.55x (M_e 64)
             //
-            // (DeepSeek's cells are means of FOUR adjacent pairs -- that arm varies ~15% run to
-            // run there and these ratios sit within a few percent of 1.00; gpt-oss's are single
-            // pairs, whose margins are an order of magnitude outside the same spread.)
-            //
-            // gpt-oss WINS at M_e=64 while DeepSeek LOSES at M_e=72, so any row floor low enough
-            // to admit the first admits the second: no value of a row floor separates them. Work per
-            // dispatch does, and the cells sort by it with no overlap on both architectures at once:
-            // the one clear loser at 2.08e8 MACs, a MARGINAL 1.049x boundary cell at 2.77e8 (eight
-            // pairs, 0.94-1.08), every materially winning cell at or over 4.15e8. The threshold below
-            // is the geometric midpoint of that last gap.
+            // At M_e 16 gpt-oss reads 1.68x and Qwen3 1.05x. The row count at which each model
+            // crosses into a material win runs from under 4 (gpt-oss) through 6-12 (DeepSeek) to
+            // 16-32 (Qwen3), so no row floor serves all three. In work a dispatch the same
+            // crossings fall at under 33, 17-35 and 25-50 MMAC, and one threshold does.
             //
             // AND THE BAR IS MATERIALITY, NOT > 1.00, because the one-time expert ingest is charged
-            // ONLY IF THIS GATE ACCEPTS -- so the gate is the one place it can be avoided. An offload
-            // at ratio r saves 1 - 1/r of prefill wall against a fixed ingest. When this was fitted
-            // the ingest was ~32 s, and the 1.049x cell did not repay its own admission until
-            // ~16600 tokens of prefill at that micro-batch size, against ~4800 at 1.22x and ~2100
-            // at gpt-oss's 1.64x. The faster ingest (~18 s on DeepSeek-V2-Lite, ~21 s on
-            // gpt-oss-20b, 0.47x and 0.51x the earlier pack) scales those to ~7700, ~2300 and
-            // ~1100 [host-computed]. The bar is unchanged: a workload that really does prefill
-            // that much at 768-1250 tokens a micro-batch sets ROCKET_MOE_MIN_WORK=240 and takes
-            // it.
+            // ONLY IF THIS GATE ACCEPTS -- so the gate is the one place it can be avoided. An
+            // offload at ratio r saves 1 - 1/r of prefill wall against that fixed ingest, 14-26 s
+            // on these three models. Qwen3 at 25 MMAC (1.05x) repays its ingest only after ~9400
+            // tokens of prefill at that micro-batch size; the next points up, 33-35 MMAC
+            // (1.16-1.19x), repay theirs in ~1500-2000, and Qwen3 at 50 MMAC in ~3400
+            // [host-computed]. The default, 30 MMAC, sits in that gap. Its one placement
+            // difference from a floor at 24, the geometric midpoint of DeepSeek's 17-35 bracket,
+            // is Qwen3-30B-A3B at 256-319 tokens a micro-batch, which 30 keeps on the CPU;
+            // ROCKET_MOE_MIN_WORK=24 takes that cell.
             //
-            // The FORM is derived; the NUMBER is fitted on two architectures, and it is where a
-            // third one gets tested. What the form does not carry is rate_cpu: gpt-oss at
-            // 5.31e8 wins 1.64x where DeepSeek at 5.54e8 wins 1.31x -- same work per dispatch,
-            // different margin, because their CPU kernels differ (MXFP4 against Q4_K). So treat
-            // the threshold as a measured boundary between two points, not as a bound.
+            // The FORM is derived; the NUMBER is fitted on three architectures. What the form does
+            // not carry is rate_cpu, or residency: at matched work gpt-oss and DeepSeek read 1.16x
+            // and 1.19x at 33-35 MMAC but 2.55x and 1.71x at 531-554, a gap that grows with work
+            // because their CPU kernels differ (MXFP4 against Q4_K), and Qwen3's partial residency
+            // dilutes its whole curve. So treat the threshold as a measured boundary between
+            // points, not as a bound.
             //
-            // WHICH FLOOR BINDS IS PER ARCHITECTURE, and on gpt-oss floor 2 never does: at the
-            // smallest micro-batch that offloads at all (n_tokens=512, rocket_moe_min_tokens)
-            // it is already at M_e=64 and 531 MMAC, and floor 2 would first bind at M_e=41 --
-            // which floor 1 has excluded. So adding floor 2 leaves gpt-oss placement untouched
-            // by construction, not only by measurement. On DeepSeek-V2-Lite it binds from
-            // M_e >= 118, i.e. past ~1250 tokens in a micro-batch.
+            // WHICH FLOOR BINDS IS PER ARCHITECTURE. gpt-oss (4 of 32, 2880x2880): the token
+            // floor and the row floor meet at n_tokens 128 (M_e 16, 133 MMAC); the work floor
+            // would bind only at M_e 4. DeepSeek-V2-Lite (6 of 64, 2048x1408): the row floor, at
+            // n_tokens 171 (M_e 16, 46 MMAC). Qwen3-30B-A3B (8 of 128, 2048x768): the work
+            // floor, at n_tokens 320 (M_e 20, 31.5 MMAC). Inkling-2-Mini (8 of 128, gate_up
+            // 2304x2304, down 1152x2304): the row floor, at n_tokens 256 (85 and 42 MMAC).
             const int64_t moe_n_used   = id->ne[0];
             const int64_t moe_n_expert = a->ne[2];
             if (moe_n_expert <= 0) return false;

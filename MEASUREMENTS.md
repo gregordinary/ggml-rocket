@@ -501,26 +501,97 @@ With the page cache dropped first, three processes requesting 24679, 26000 and 2
 separate probe. `MemAvailable` already counts most reclaimable page cache, so why dropping it
 steadies the budget is not established.
 
-DeepSeek-V2-Lite's ratios in the `M_e` table are means of adjacent pairs: four at `M_e` = 72 and
-144, eight at 96, and two at 192. Its offloaded configuration varies ~15% run to run, so a single
-pair cannot decide a ratio this close to 1.00. gpt-oss-20b's ratios are single pairs, whose margins
-sit an order of magnitude outside that spread. The work minimum's form is derived, and its value
-is fitted on two architectures. Qwen3-30B-A3B confirms its direction but not its position: halving
-the work per dispatch at matched residency lowered `ROCKET_MOE=1` from 0.834x to 0.661x.
+The work-per-dispatch map ran one point per `llama-bench` process, `-r` 3-16 by point, over four
+passes with the configuration order rotated. Each process followed a memory reset and a discarded
+warm-up process, and each ratio pairs two configurations within a pass. The offloaded
+configuration disabled the work minimum and set a bucket minimum of 4, 16 or 32 rows. It kept the
+pre-flight, so it placed whole stacks and streamed nothing.
 
-Qwen3-30B-A3B's `ROCKET_MOE=1` figure in [MOE.md](MOE.md), 0.800x at 62% resident, is three
-rotated passes with a memory reset before every configuration [HW sweep 2026-08-30]. The 0.834x
-above, at 62.4% resident, is three process pairs with the configurations alternated and the page
-cache dropped first [HW sweep 2026-08-27]. It stays here because its series also ran `-ub` 1024,
-which gives the matched-residency comparison.
+An untimed trace process with `ROCKET_DEBUG=1` counted the experts first ingested in each
+repetition. The steady figure is the zero-ingest intercept of a per-process least-squares fit of
+repetition time on that count [host-computed]. Where some repetitions ingested under 0.5% of their
+time, their mean agrees with the fit within 0.02.
+
+`llama-bench`'s own mean includes the experts ingested inside timed repetitions, so it is lower
+at the small points. It measured DeepSeek-V2-Lite at 0.91-0.95x at 17 million MACs and 1.15x at
+35, and gpt-oss-20b at 1.00x at 33 and 1.25x at 66. At 133-138 million MACs the 4-row bucket
+minimum measured 1.57x and 1.70x, against 1.52x and 1.68x at the map's 32- and 16-row minimums.
+DeepSeek-V2-Lite's 208 million MACs, 1.77x, sat above both neighbours in all four passes, for a
+reason not established. gpt-oss-20b placed 63 or 64 stacks across a 2 MB edge of the RAM budget,
+and a 64-stack process ran 1-4% faster.
+
+The Qwen3-30B-A3B points ran `pp2048` on the second RK1. The `-ub` 256 and 512 points are three
+rotated passes with `ROCKET_MOE_MIN_WORK=24` and the current bucket and token minimums. The same
+fit scores them. The `-ub 2048` point is four rotated passes with `ROCKET_MOE_MIN_WORK=0`, whose
+steady figure is the mean of the last three of six repetitions. A `pp640` run at the current
+minimums placed no expert at `-ub 256` and 80 stacks at `-ub 320` [HW sweep 2026-11-24].
+
+On Qwen3-30B-A3B the fit's slope was 6-8x the ingest per expert. The offloaded configuration read
+205-803 MB of GGUF pages back from storage per repetition, and the slope includes that re-read. A
+fit that charges the re-read separately gives 1.140-1.153x at 50 million MACs, and the last
+repetition alone 1.120-1.129x.
+
+DeepSeek-V2-Lite at `pp2048` and `-ub 512` is three rotated passes of the current build against
+`ROCKET_MOE=0`: 1.479-1.483x steady and 1.465-1.471x as `llama-bench` charges it. The same
+placement set by environment variable on the earlier build measured 1.446-1.474x in three passes
+earlier that day. Its 1.69-1.72x at `-ub 2048` is the map's `pp2048` point, at a 32-row bucket
+minimum. gpt-oss-20b's 2.69-2.71x is the map's `pp2048` point, whose placement equals the current
+default's.
+
+The map of 2026-08-27 ran at ~816 MHz with SPLL unprogrammed, with the default placement against
+`ROCKET_MOE=0`. It measured gpt-oss-20b at 1.64x, 1.77x, 1.91x, 2.05x and 2.08x at `M_e` 64, 96,
+128, 192 and 256. It measured DeepSeek-V2-Lite at 0.948x, 1.049x, 1.225x and 1.313x at `M_e` 72,
+96, 144 and 192, each a mean of two to eight adjacent pairs. Those set the earlier minimums of 340
+million MACs and 64 rows.
+
+The same session measured DeepSeek-V2-Lite with its experts on the NPU at 19.09 t/s at `pp512` and
+27.9 at `pp2048`, 0.73x and 1.29x `ROCKET_MOE=0` (26.04 and 21.63 t/s). The CPU backend measured
+19.54 and 18.50 t/s. Halving the work per dispatch at matched residency lowered Qwen3-30B-A3B's
+`ROCKET_MOE=1` from 0.834x to 0.661x.
+
+On 2026-08-30, Qwen3-30B-A3B at `-ub 2048` measured 1.000x `ROCKET_MOE=0` with its experts
+declined, and `ROCKET_MOE=1` 0.800x with 62% resident. Those are three rotated passes with a memory
+reset before every configuration. The 0.834x above, at 62.4% resident, is three process pairs with
+the configurations alternated and the page cache dropped first [HW sweep 2026-08-27]. Its series
+also ran `-ub` 1024, which gives the matched-residency comparison. On 2026-11-24, `ROCKET_MOE=1`
+at `-ub 2048` measured 1.075-1.084x with 61% resident.
 
 The DeepSeek-V2-Lite perplexity differences at `-c 2048` are paired per-chunk differences over 8
 chunks. The absolute error bar, ±2.5%, would resolve none of them, and pairing on the same chunks
 cancels the variance both configurations share.
 
-Each ingest break-even count is the 2026-08 count at that ratio, scaled by the model's ingest
-ratio. That ratio compares the current build with the earlier pack in one session: 0.47x on
-DeepSeek-V2-Lite and 0.51x on gpt-oss-20b.
+The ingest table reads the backend's teardown line over 26 DeepSeek-V2-Lite and 31 gpt-oss-20b
+processes at `pp512` to `pp2048`, and four Qwen3-30B-A3B processes at `pp2048`. The expert count
+grows with the prompt length and the repetitions. `llama-bench`'s warm-up repetition took 95-99%
+of the ingest on DeepSeek-V2-Lite and 79-94% on gpt-oss-20b, the smaller share at the shorter
+prompt. On a build of 2026-10-09, with governor `ondemand`, the ingest measured ~21 s for ~1575
+gpt-oss-20b experts: 11.2-11.8 s conversion and 9.4-9.9 s pack, 13 ms each. It measured ~18 s for
+4746 DeepSeek-V2-Lite experts, 6.4-6.6 s and 11.7-11.8 s. That pack ran at ~1.3 GB/s.
+
+Each prefill count to repay the ingest divides the ingest's seconds by the steady time the offload
+saves per prompt token [host-computed]. The 33-35 million MAC counts use the map's points and the
+same model's ingest.
+
+At `pp2048`, `-ub 2048` measured 1.191-1.221x the default `-ub` on gpt-oss-20b over four passes,
+and 1.722-1.730x on DeepSeek-V2-Lite, under the earlier minimums [HW sweep 2026-11-24]. Those
+declined DeepSeek-V2-Lite's experts at the default `-ub`, and placed gpt-oss-20b's there on the
+64-row ladder. At gpt-oss-20b's default `-ub`, the current minimums ran 1.066-1.088x the earlier
+ones at the same 63 stacks, on the second RK1. On 2026-08-29, `-ub 2048` measured 1.254x on
+gpt-oss-20b and 1.323x on DeepSeek-V2-Lite.
+
+Inkling-2-Mini's figures are three rotated passes at the current minimums, run without root. Each
+configuration evicted the GGUF's pages from the page cache with fadvise instead of dropping the
+caches, and the memory was not compacted. As `llama-bench` charges it, the ratio measured 1.497x,
+1.532x and 1.525x. The steady figure fits one ingest slope across the three processes, giving
+1.497x to 1.530x. A fit per process came out with slopes of either sign. The late ingest is
+under 1% of a repetition, and the offloaded repetitions vary by about 4%.
+
+The scratch-slot counts at `-ub 2048` come from an earlier form of the warning
+[HW sweep 2026-11-24]. It printed on every call while the backend held 28 distinct shapes. On
+Qwen3-30B-A3B and Inkling-2-Mini it printed only during the warm-up repetition and then stopped
+while dispatches continued, so the count passed 28. With two expert shapes, a 29th needs the
+2048-row bucket, which an expert reaches only with more than 1536 rows. The library logged no
+reallocation on either model with its debug log on.
 
 On the build that first held experts resident, the fp16 dequant route dequantized each gpt-oss-20b
 expert in 75 ms per micro-batch. At ~1580 expert dequantizations per prefill, that is ~119 s before
