@@ -332,6 +332,13 @@ of a 97.8 s pinned prefill, 3.46 s gathering and 1.98 s scattering. The thread-c
 three configurations in three rotated passes. A fit of `G_k = A/k + B` to the table leaves a
 fixed 0.55 s, which bounds what workers past four can save.
 
+The streamed dequantization's before and after are the scalar and the NEON conversion. Both
+ran on llama.cpp b11539 with the same `librocketnpu`, on an RK1 at 927.5 MHz
+[HW sweep 2026-11-29]. Every model ran three passes with the two builds in rotated order, after one discarded process.
+There was no memory reset. `ROCKET_MM_PROFILE` on Llama-3.2-3B `Q4_K_M` put `weight_dequant` at
+19.79 s before and 3.95 s after, over six `pp512` prefills. `llama-perplexity` over wikitext-2, six
+512-token chunks, printed the same value at every chunk on both builds, each run twice.
+
 The quantization table's configurations ran on one build, selected by environment alone, on the
 second RK1 at 1028 MHz [HW sweep 2026-11-21]. Each process followed a memory reset and a discarded
 warm-up process. Three passes ran with the order rotated, and each ratio pairs two configurations

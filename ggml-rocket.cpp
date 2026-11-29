@@ -1502,6 +1502,47 @@ static void rk_rows_fanout(int nc, int64_t rows,
 // leaves any pad rows beyond M zero (value-initialized). Weights are left as is
 // (bounded; the outlier problem is activations, per the quant findings).
 //
+// Row converters between f32 and the two 16-bit float types, lanes where the part has them
+// (FCVTN / FCVTL, base AArch64) and ggml's own scalar converters in the tails and elsewhere.
+// Bit-identical to ggml's per-element functions on every value that is not a NaN: both round
+// to nearest even, overflow to inf past 65519 and keep fp16 subnormals. A NaN stays a NaN,
+// whose payload the two need not share.
+static inline void rk_f16_to_f32_row(const ggml_fp16_t * s, float * d, int64_t n) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    const __fp16 * sh = (const __fp16 *)s;
+    for (; k + 8 <= n; k += 8) {
+        const float16x8_t v = vld1q_f16(sh + k);
+        vst1q_f32(d + k,     vcvt_f32_f16(vget_low_f16(v)));
+        vst1q_f32(d + k + 4, vcvt_high_f32_f16(v));
+    }
+#endif
+    for (; k < n; k++) d[k] = ggml_fp16_to_fp32(s[k]);
+}
+static inline void rk_f32_to_f16_row(const float * s, ggml_fp16_t * d, int64_t n) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 8 <= n; k += 8)
+        vst1q_f16(dh + k, vcvt_high_f16_f32(vcvt_f16_f32(vld1q_f32(s + k)), vld1q_f32(s + k + 4)));
+#endif
+    for (; k < n; k++) d[k] = ggml_fp32_to_fp16(s[k]);
+}
+static inline void rk_bf16_to_f16_row(const ggml_bf16_t * s, ggml_fp16_t * d, int64_t n) {
+    int64_t k = 0;
+#ifdef ROCKET_NEON_FP16
+    const uint16_t * su = (const uint16_t *)s;      // bf16 is the top half of the f32 it stands for
+    __fp16 * dh = (__fp16 *)d;
+    for (; k + 8 <= n; k += 8) {
+        const uint16x8_t v = vld1q_u16(su + k);
+        const float32x4_t lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v), 16));
+        const float32x4_t hi = vreinterpretq_f32_u32(vshll_high_n_u16(v, 16));
+        vst1q_f16(dh + k, vcvt_high_f16_f32(vcvt_f16_f32(lo), hi));
+    }
+#endif
+    for (; k < n; k++) d[k] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(s[k]));
+}
+
 // One row: returns the row's scale and writes its K fp16 values.
 static inline float rk_pack_act_row(const float * row, ggml_fp16_t * d, int64_t K) {
     int64_t k = 0;
@@ -3909,7 +3950,7 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
         // runs per micro-batch on the prefill critical path, and rows are independent.
         const float * b = (const float *)B_src;
         auto cvt_rows = [&](int64_t n0, int64_t n1) {
-            ggml_fp32_to_fp16_row(b + n0 * K, B16 + n0 * K, (n1 - n0) * K);
+            rk_f32_to_f16_row(b + n0 * K, B16 + n0 * K, (n1 - n0) * K);
         };
         const int nthr = rocket_dequant_threads();
         if (N < 64 || nthr <= 1) { cvt_rows(0, N); return true; }
@@ -3929,8 +3970,7 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
         // the persistent dequant pool. Bit-identical to the serial loop -- disjoint
         // output rows, no cross-row state -- and mirrors the quantized fan-out below.
         auto cvt_rows = [&](int64_t n0, int64_t n1) {
-            for (int64_t i = n0 * K; i < n1 * K; i++)
-                B16[i] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(b[i]));
+            rk_bf16_to_f16_row(b + n0 * K, B16 + n0 * K, (n1 - n0) * K);
         };
         const int nthr = rocket_dequant_threads();
         if (N < 64 || nthr <= 1) { cvt_rows(0, N); return true; }
@@ -3956,7 +3996,7 @@ static bool rocket_weight_to_fp16(const void * B_src, ggml_type t,
             std::vector<float> frow((size_t)K);
             for (int64_t n = n0; n < n1; n++) {
                 tr->to_float((const char *)B_src + (size_t)n * rbytes, frow.data(), K);
-                ggml_fp32_to_fp16_row(frow.data(), B16 + n * K, K);
+                rk_f32_to_f16_row(frow.data(), B16 + n * K, K);
             }
         };
         const int nthr = rocket_dequant_threads();
@@ -4032,7 +4072,7 @@ static inline void rk_weight_row_f32(const void * B_src, ggml_type t, int64_t n,
     if (t == GGML_TYPE_F32) {
         memcpy(frow, (const float *)B_src + n * K, (size_t)K * sizeof(float));
     } else if (t == GGML_TYPE_F16) {
-        ggml_fp16_to_fp32_row((const ggml_fp16_t *)B_src + n * K, frow, K);
+        rk_f16_to_f32_row((const ggml_fp16_t *)B_src + n * K, frow, K);
     } else if (t == GGML_TYPE_BF16) {
         ggml_bf16_to_fp32_row((const ggml_bf16_t *)B_src + n * K, frow, K);
     } else {
@@ -4087,7 +4127,7 @@ static bool rocket_weight_to_fp16_pow2(const void * B_src, ggml_type t, int64_t 
                 for (int64_t k = 0; k < K; k++) frow[k] *= f;
                 rexp[(size_t)n] = e;
             }
-            ggml_fp32_to_fp16_row(frow.data(), B16 + n * K, K);
+            rk_f32_to_f16_row(frow.data(), B16 + n * K, K);
         }
     };
     const int nthr = rocket_dequant_threads();
@@ -4133,7 +4173,7 @@ static void rk_weight_to_fp32(const void * B_src, ggml_type t,
     auto cvt_rows = [&](int64_t n0, int64_t n1) {
         const size_t o = (size_t)n0 * K, n = (size_t)(n1 - n0) * K;
         if      (t == GGML_TYPE_BF16) ggml_bf16_to_fp32_row((const ggml_bf16_t *)B_src + o, Bf + o, n);
-        else if (t == GGML_TYPE_F16)  ggml_fp16_to_fp32_row((const ggml_fp16_t *)B_src + o, Bf + o, n);
+        else if (t == GGML_TYPE_F16)  rk_f16_to_f32_row((const ggml_fp16_t *)B_src + o, Bf + o, n);
         else                          memcpy(Bf + o, (const float *)B_src + o, n * sizeof(float));
     };
     const int nthr = rocket_dequant_threads();

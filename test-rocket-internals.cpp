@@ -482,6 +482,47 @@ static void test_rotate_prev(void) {
     CHECK(same, "Paley rotation bit-identical to the previous form, K 960/3840/7680/15360");
 }
 
+// The row converters against ggml's per-element functions: every fp16 and bf16 pattern, and the
+// f32 values on both sides of each fp16 rounding and range boundary. A NaN must stay a NaN.
+static void test_row_converters(void) {
+    printf("-- fp16 / bf16 row converters against ggml's scalar ones\n");
+    auto f16_nan = [](ggml_fp16_t h) { return (h & 0x7c00) == 0x7c00 && (h & 0x3ff); };
+    std::vector<ggml_fp16_t> h(65536 + 3), hb(65536 + 3), hb_ref;
+    std::vector<ggml_bf16_t> bf(65536 + 3);
+    for (size_t i = 0; i < h.size(); i++) { h[i] = (ggml_fp16_t)i; bf[i].bits = (uint16_t)i; }
+    std::vector<float> f(h.size());
+    rk_f16_to_f32_row(h.data(), f.data(), (int64_t)h.size());
+    rk_bf16_to_f16_row(bf.data(), hb.data(), (int64_t)bf.size());
+    bool a = true, b = true;
+    for (size_t i = 0; i < h.size(); i++) {
+        const float w = ggml_fp16_to_fp32(h[i]);
+        a &= (w != w) ? f[i] != f[i] : memcmp(&w, &f[i], 4) == 0;
+        const ggml_fp16_t wb = ggml_fp32_to_fp16(ggml_bf16_to_fp32(bf[i]));
+        b &= f16_nan(wb) ? f16_nan(hb[i]) : wb == hb[i];
+    }
+    CHECK(a, "fp16 -> f32: all 65536 patterns");
+    CHECK(b, "bf16 -> fp16: all 65536 patterns");
+    // f32 -> fp16: the midpoint between every pair of neighbouring fp16 values and one ulp
+    // either side of it, both signs, plus noise over the whole exponent range.
+    std::vector<float> x;
+    for (uint32_t i = 0; i < 0x7c00; i++) {
+        const float lo = ggml_fp16_to_fp32((ggml_fp16_t)i);
+        const float hi = i + 1 < 0x7c00 ? ggml_fp16_to_fp32((ggml_fp16_t)(i + 1)) : 65536.0f;
+        const float mid = lo + (hi - lo) * 0.5f;
+        for (float v : { lo, mid, nextafterf(mid, 0.0f), nextafterf(mid, INFINITY) }) {
+            x.push_back(v); x.push_back(-v);
+        }
+    }
+    for (float v : { 65504.0f, 65519.0f, 65519.996f, 65520.0f, 65536.0f, 1e38f, INFINITY, 1e-45f, 1e-38f, 5.9e-8f, 2.9e-8f })
+        { x.push_back(v); x.push_back(-v); }
+    for (int i = 0; i < 2000000; i++) x.push_back(ldexpf(rk_test_rand(), (i % 60) - 30));
+    std::vector<ggml_fp16_t> y(x.size());
+    rk_f32_to_f16_row(x.data(), y.data(), (int64_t)x.size());
+    bool c = true;
+    for (size_t i = 0; i < x.size(); i++) c &= y[i] == ggml_fp32_to_fp16(x[i]);
+    CHECK(c, "f32 -> fp16: every fp16 rounding boundary, the range limits, and 2M values");
+}
+
 // The int8 route's activation memo (rk_int8_act): a later projection reading the same src1
 // in the same graph_compute call gets the codes already made; anything else converts afresh.
 static void test_act_memo(void) {
@@ -987,6 +1028,7 @@ int main(void) {
     test_h60();
     test_convert_fanout();
     test_rotate_prev();
+    test_row_converters();
     test_act_memo();
     test_breaker();
     test_repacked_sources();

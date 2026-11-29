@@ -97,7 +97,25 @@ perplexity is bit-identical to the streamed route's:
 | Phi-4-mini | 35.94 | 54.18 | 54.40 | 1.00x |
 
 **Conditions:** `pp2048` at the default `-ub`, llama.cpp b10558, governor `performance`, every
-weight resident [HW sweep 2026-08-29/31].
+weight resident [HW sweep 2026-08-29/31]. The streamed route's dequantization is faster from
+2026-11-29, as the next table shows.
+
+| Model | Streamed before, t/s | Streamed, t/s | Speedup |
+|---|---:|---:|---:|
+| Llama-3.2-3B `Q4_K_M` | 62.3-62.5 | 91.9-92.1 | 1.473-1.475x |
+| Llama-3.2-3B `Q8_0` | 62.7-63.1 | 92.9-93.2 | 1.476-1.478x |
+| Qwen3.5-9B `Q4_K_M` | 24.5-25.2 | 36.1-36.5 | 1.44-1.47x |
+| Gemma-4-12B `Q4_K_M` | 16.4-16.7 | 24.4-25.3 | 1.46-1.53x |
+
+**Conditions:** RK1 at 927.5 MHz (the 900 MHz request), `pp512` at the default `-ub`, `--repack 0`,
+`taskset 0xf0 -t 4`, governor `performance`, llama.cpp b11539, three passes in rotated order
+[HW sweep 2026-11-29]. On Llama-3.2-3B the perplexity is identical on both builds at every chunk.
+
+The dequantization converts each row to fp16 in NEON lanes, and takes 0.20x the time the scalar
+conversion took. The resident route does not dequantize per call and runs at the same rate on both
+builds. Residency therefore gains less: 1.34x the streamed default on Llama-3.2-3B `Q4_K_M` at
+`pp512`, 122-126 t/s against 92. The ratios below predate the faster conversion, and the streamed
+configurations in them are slower than today's.
 
 The cost is the full fp16 footprint in resident buffers, which cancels the RAM that quantization
 saved. Use `auto`, which sizes its budget from free RAM. A blanket `1` uses the 2 GB
@@ -180,6 +198,10 @@ at its first call of 256 rows or more. With every weight resident, a micro-batch
 more runs at 4.1-4.2x the CPU on the 9B. Between the crossover and 256 rows the default keeps a
 micro-batch on the CPU. There the streamed offload measures 1.24x the CPU at 192 rows on the 9B.
 Measure the crossover on your model before lowering `ROCKET_MIN_M_QUANT` below 256.
+
+The crossovers and the table above predate the faster fp16 conversion that
+[Quantized weights](#quantized-weights) measures, so the offload's crossover is earlier than they
+show [expected].
 
 The dequantization is threaded across the A76 cores by default (`ROCKET_DEQUANT_THREADS`). It is
 bit-exact and needs no extra RAM. On a 9B `Q4_K`, eight A76 and A55 threads gave

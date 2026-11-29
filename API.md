@@ -276,8 +276,8 @@ of an out-of-tree backend. Its buffers and its placement work as follows:
 - For ggml's scheduler to move an op in a host buffer onto an accelerator device, both
   `supports_op` and `offload_op` must return true. The BLAS backend works the same way. A NULL
   `offload_op` leaves the device listed at startup, running zero matmuls.
-- `ggml_fp16_t` (`uint16_t`) has the IEEE half-precision bit layout of `_Float16`, so the
-  backend fills `librocketnpu`'s `_Float16*` buffers with `ggml_fp32_to_fp16_row` and a cast.
+- `ggml_fp16_t` (`uint16_t`) has the IEEE half-precision bit layout of `_Float16`. The backend
+  therefore passes its own fp16 buffers to `librocketnpu` with a cast.
 - If an NPU job fails, the backend computes that op, or that slice of it, on its host reference
   and logs a warning. The graph continues. A matmul fallback computes in fp64.
   `ggml_backend_rocket_cpu_fallbacks` counts them.
