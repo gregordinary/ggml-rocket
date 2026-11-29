@@ -427,15 +427,16 @@ the four A76 cores:
 
 | `ROCKET_FA_THREADS` | Host walk time per prefill |
 |---:|---:|
-| 1 | 5.80 s |
-| 2 | 3.17 s |
-| 4 | 1.87 s |
+| 1 | 1.74-1.76 s |
+| 4 | 0.86-0.88 s |
 
-**Conditions:** Gemma-4-12B F16, `pp2048`, host pinned to the A76 cores [HW sweep 2026-09-07].
+**Conditions:** Gemma-4-12B F16, `pp2048`, host pinned to the A76 cores, RK1 at 927.5 MHz (the
+900 MHz request), read from `ROCKET_FA_TIMING` in two processes a setting [HW sweep 2026-11-29].
 
-At 4 workers, prefill measured 1.039x as fast as at 1. The walks are 6.0% of a pinned prefill
-there, so more workers can add at most ~0.6%. The default stays 1 because the gain is measured on
-one model at one shape.
+At 4 workers, prefill measured 1.003-1.029x as fast as at 1 over five pairs. The walks are 2.5% of
+a ~70 s prefill at 1 worker. The default stays 1 because the gain is measured on one model at one
+shape. The Q conversion and the output scatter run in NEON lanes. At 1 worker they cut the walks
+from 6.3 s to 1.7 s, and the same prefill runs 1.03-1.09x as fast.
 
 ## CPU threads
 

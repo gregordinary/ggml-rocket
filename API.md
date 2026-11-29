@@ -96,7 +96,7 @@ Two groups read an empty value differently:
 | `ROCKET_FA_ROWMAJOR` | on | (read by `librocketnpu`) The NPU writes the scores and reads the softmax's output as plain rows, so the host converts neither to or from the tile layout. `0` restores the tiled handoff. A head alone in its chained group at long context differs by a few fp16 ulps between the two |
 | `ROCKET_ATTN_HOST_SOFTMAX` | host | (read by `librocketnpu`) A nonzero value runs the attention softmax on the host, and `0` runs it on the NPU. Unset, flash attention runs it on the host, because its scores are already there for the additive mask |
 | `ROCKET_FA_QSCALE` | 1 | Folds the op's scale into Q as the handler converts Q to fp16, so the fp16 scores overflow only past `65504/scale` ([`FLASH_ATTN_EXT` accumulator](#flash_attn_ext-accumulator)) |
-| `ROCKET_FA_THREADS` | 1 | The number of host workers for the attention handler's gather and scatter, clamped to the `ROCKET_DEQUANT_THREADS` pool. Set 4 for the measured gain ([TUNING.md](TUNING.md#host-threads-for-attention)) |
+| `ROCKET_FA_THREADS` | 1 | The number of host workers for the attention handler's gather and scatter, clamped to the `ROCKET_DEQUANT_THREADS` pool. 4 measures 1.003-1.029x ([TUNING.md](TUNING.md#host-threads-for-attention)) |
 | `ROCKET_FLASH_ATTN_NO_CTX` | off | Forces attention onto the per-call route, with its own file descriptors and scratch, instead of the persistent `rocket_fa_ctx` |
 
 ### RK3576

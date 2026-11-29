@@ -1299,7 +1299,7 @@ static int g_fatiming_armed = 0;
 static void rocket_fatiming_dump(void) {
     double tot = g_fatiming.gather_ms + g_fatiming.compute_ms + g_fatiming.scatter_ms;
     if (tot <= 0) return;
-    GGML_LOG_INFO(
+    ROCKET_LOGI(   // the rocket channel, as the other profiler dumps: llama-bench silences ggml's
         "ROCKET FA total(ms): gather=%.0f (%.0f%%) compute=%.0f (%.0f%%) scatter=%.0f (%.0f%%) "
         "over %ld ops, n_kv [%d..%d]\n",
         g_fatiming.gather_ms,  100.0 * g_fatiming.gather_ms  / tot,
@@ -5802,6 +5802,39 @@ static void rocket_fa_ref_f32(const ggml_tensor * q, ggml_tensor * dst,
     });
 }
 
+// One Q row of the FA gather: n f32 values `nb0` bytes apart, scaled, to fp16. Returns the
+// largest magnitude AFTER the scale, ignoring a NaN as fmaxf does. One FA scatter row: n fp16
+// values to f32 values `nb0` bytes apart. llama.cpp's Q view and the op's dst are contiguous
+// along a row (nb0 == 4), and those rows take the lanes; the strided loop is the general case.
+static inline float rk_fa_q_row(const char * src, size_t nb0, ggml_fp16_t * d, int64_t n, float scale) {
+    float amax = 0.0f;
+    int64_t c = 0;
+#ifdef ROCKET_NEON_FP16
+    if (nb0 == sizeof(float)) {
+        const float * s = (const float *)src;
+        const float32x4_t vs = vdupq_n_f32(scale);
+        float32x4_t vm = vdupq_n_f32(0.0f);
+        __fp16 * dh = (__fp16 *)d;
+        for (; c + 4 <= n; c += 4) {
+            const float32x4_t x = vmulq_f32(vs, vld1q_f32(s + c));
+            vm = vmaxnmq_f32(vm, vabsq_f32(x));
+            vst1_f16(dh + c, vcvt_f16_f32(x));
+        }
+        amax = vmaxnmvq_f32(vm);
+    }
+#endif
+    for (; c < n; c++) {
+        const float x = scale * *(const float *)(src + (size_t)c * nb0);
+        amax = fmaxf(amax, fabsf(x));
+        d[c] = ggml_fp32_to_fp16(x);
+    }
+    return amax;
+}
+static inline void rk_fa_o_row(const ggml_fp16_t * s, char * dst, size_t nb0, int64_t n) {
+    if (nb0 == sizeof(float)) { rk_f16_to_f32_row(s, (float *)dst, n); return; }
+    for (int64_t c = 0; c < n; c++) *(float *)(dst + (size_t)c * nb0) = ggml_fp16_to_fp32(s[c]);
+}
+
 static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -5871,12 +5904,8 @@ static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggm
             const int h = (int)(r / n_tokens), t = (int)(r % n_tokens);
             ggml_fp16_t * dstrow = Qd + (size_t)r * head_dim;
             const char * src = qb + (size_t)t*q->nb[1] + (size_t)h*q->nb[2];
-            float amax = 0.0f;
-            for (int c = 0; c < head_dim; c++) {   // Q is F32; the op's scale is folded in here
-                const float x = q_scale * *(const float *)(src + (size_t)c*q->nb[0]);
-                amax = fmaxf(amax, fabsf(x));
-                dstrow[c] = ggml_fp32_to_fp16(x);
-            }
+            // Q is F32; the op's scale is folded in here
+            const float amax = rk_fa_q_row(src, q->nb[0], dstrow, head_dim, q_scale);
             if (amax > 65504.0f) q_out_of_range.store(true, std::memory_order_relaxed);
         }
     });
@@ -6010,8 +6039,7 @@ static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggm
             for (int h = 0; h < n_head; h++) {
                 const ggml_fp16_t * srcrow = Od + ((size_t)h * n_tokens + (size_t)t) * dv;
                 char * dr = db + (size_t)h*dst->nb[1] + (size_t)t*dst->nb[2];
-                for (int c = 0; c < dv; c++)
-                    *(float *)(dr + (size_t)c*dst->nb[0]) = ggml_fp16_to_fp32(srcrow[c]);
+                rk_fa_o_row(srcrow, dr, dst->nb[0], dv);
             }
     });
     if (fatiming) rocket_fatiming_add(t_g1 - t_g0, t_c1 - t_g1, rocket_now_ms() - t_c1, n_kv);

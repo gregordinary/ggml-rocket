@@ -750,6 +750,55 @@ static void test_rk76_host(void) {
     ggml_free(gctx);
 }
 
+// The FA handler's Q gather and O scatter rows against the scalar strided loops.
+static void test_fa_rows(void) {
+    printf("-- FLASH_ATTN_EXT: the Q gather and O scatter rows against their scalar loops\n");
+    bool q_ok = true, o_ok = true;
+    for (int64_t n : { (int64_t)1, (int64_t)3, (int64_t)4, (int64_t)32, (int64_t)67, (int64_t)256 })
+        for (size_t nb : { sizeof(float), 3 * sizeof(float) })
+            for (float scale : { 1.0f, 0.0625f, 4000.0f }) {
+                const size_t step = nb / sizeof(float);
+                std::vector<float> src = rk_test_rows(1, (int64_t)(n * step) < 64 ? 64 : (int64_t)(n * step), 0);
+                if (n > 2) src[2 * step] = 30000.0f;             // past fp16's range once scaled
+                if (n > 3) src[3 * step] = NAN;                  // ignored by the maximum
+                std::vector<ggml_fp16_t> d0((size_t)n), d1((size_t)n);
+                float a0 = 0.0f;
+                for (int64_t c = 0; c < n; c++) {
+                    const float x = scale * src[(size_t)c * step];
+                    a0 = fmaxf(a0, fabsf(x));
+                    d0[(size_t)c] = ggml_fp32_to_fp16(x);
+                }
+                const float a1 = rk_fa_q_row((const char *)src.data(), nb, d1.data(), n, scale);
+                for (int64_t c = 0; c < n; c++) {
+                    const bool nan0 = (d0[(size_t)c] & 0x7fff) > 0x7c00, nan1 = (d1[(size_t)c] & 0x7fff) > 0x7c00;
+                    q_ok &= nan0 ? nan1 : d0[(size_t)c] == d1[(size_t)c];
+                }
+                q_ok &= memcmp(&a0, &a1, sizeof a0) == 0;
+                std::vector<float> o0((size_t)n * step, 7.0f), o1((size_t)n * step, 7.0f);
+                for (auto & h : d0) if ((h & 0x7fff) > 0x7c00) h = 0x3c00;
+                for (int64_t c = 0; c < n; c++) o0[(size_t)c * step] = ggml_fp16_to_fp32(d0[(size_t)c]);
+                rk_fa_o_row(d0.data(), (char *)o1.data(), nb, n);
+                o_ok &= memcmp(o0.data(), o1.data(), o0.size() * sizeof(float)) == 0;
+            }
+    CHECK(q_ok, "Q rows: values and the range maximum, contiguous and strided, NaN ignored");
+    CHECK(o_ok, "O rows: values, contiguous and strided, nothing written between");
+    // The split the threaded walks make, on the two rows above: any chunk count is the serial walk.
+    const int64_t R = 37, n = 64;
+    const std::vector<float> src = rk_test_rows(R, n, 0);
+    std::vector<ggml_fp16_t> ref((size_t)(R * n));
+    for (int64_t r = 0; r < R; r++) rk_fa_q_row((const char *)(src.data() + r * n), 4, ref.data() + r * n, n, 0.125f);
+    bool split = true;
+    for (int nc = 1; nc <= 9; nc++) {
+        std::vector<ggml_fp16_t> got((size_t)(R * n), 0x7e00);
+        rk_fa_walk(nc, R, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; r++) rk_fa_q_row((const char *)(src.data() + r * n), 4, got.data() + r * n, n, 0.125f);
+        });
+        // A chunk count past the pool's width leaves rows unwalked; the handler clamps to it.
+        if (nc <= rocket_get_dequant_pool().size()) split &= got == ref;
+    }
+    CHECK(split, "a walk split into any chunk count up to the pool's width covers every row, identically");
+}
+
 // The int8 route's activation memo (rk_int8_act): a later projection reading the same src1
 // in the same graph_compute call gets the codes already made; anything else converts afresh.
 static void test_act_memo(void) {
@@ -1280,6 +1329,7 @@ int main(void) {
     test_row_converters();
     test_quant_weights();
     test_rk76_host();
+    test_fa_rows();
     test_act_memo();
     test_breaker();
     test_repacked_sources();

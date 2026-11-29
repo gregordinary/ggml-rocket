@@ -327,10 +327,13 @@ measurement ran at ~816 MHz with a serial dequantization, against a CPU backend 
 repack. A 2026-11-02 measurement at 928 MHz with SPLL unprogrammed put the 9B's crossover at
 ~145 rows.
 
-The 5.6% share in `ROCKET_FA_THREADS` is from a `ROCKET_FA_TIMING=1` readout: the walks took 5.44 s
-of a 97.8 s pinned prefill, 3.46 s gathering and 1.98 s scattering. The thread-count sweep ran
-three configurations in three rotated passes. A fit of `G_k = A/k + B` to the table leaves a
-fixed 0.55 s, which bounds what workers past four can save.
+The `ROCKET_FA_THREADS` walk times are from `ROCKET_FA_TIMING=1` with `llama-bench -v`. Two
+processes a setting ran Gemma-4-12B F16 at `pp2048 -fa 1`, pinned to the A76 cores, in rotated
+order. Each process runs two prefills, so a printed total is halved. The scalar conversions' walks
+took 6.3-6.4 s per prefill in the same runs: 4.5 s gathering and 1.9 s scattering. The wall ratios
+pair five runs within a pass, with no memory reset, on an RK1 at 927.5 MHz
+[HW sweep 2026-11-29]. The scalar form's own sweep measured 5.80, 3.17 and 1.87 s at 1, 2 and
+4 workers [HW sweep 2026-09-07].
 
 The streamed dequantization's before and after are the scalar and the NEON conversion. Both
 ran on llama.cpp b11539 with the same `librocketnpu`, on an RK1 at 927.5 MHz
