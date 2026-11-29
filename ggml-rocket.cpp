@@ -1967,7 +1967,24 @@ static bool rk_hadamard_ok(int K) {
     return rk_ispow2(K) || (K % 60 == 0 && rk_ispow2(K/60) && K/60 <= 4096);
 }
 static void rk_fwht(float *v, int n) {
-    for (int len = 1; len < n; len <<= 1)
+    int len0 = 1;
+#ifdef ROCKET_NEON_F32
+    // The first two stages pair neighbours and neighbours-but-one, so both run inside one
+    // register: each output is the same one addition or subtraction as the scalar stage's.
+    if (n >= 4) {
+        for (int i = 0; i < n; i += 4) {
+            const float32x4_t x = vld1q_f32(v + i);                             // a b c d
+            const float32x4_t e = vtrn1q_f32(x, x), o = vtrn2q_f32(x, x);       // a a c c / b b d d
+            const float32x4_t y = vtrn1q_f32(vaddq_f32(e, o), vsubq_f32(e, o)); // a+b a-b c+d c-d
+            const float32x4_t lo = vcombine_f32(vget_low_f32(y),  vget_low_f32(y));
+            const float32x4_t hi = vcombine_f32(vget_high_f32(y), vget_high_f32(y));
+            vst1q_f32(v + i, vcombine_f32(vget_low_f32(vaddq_f32(lo, hi)),
+                                          vget_low_f32(vsubq_f32(lo, hi))));
+        }
+        len0 = 4;
+    }
+#endif
+    for (int len = len0; len < n; len <<= 1)
         for (int i = 0; i < n; i += len << 1) {
             int j = i;
 #ifdef ROCKET_NEON_F32

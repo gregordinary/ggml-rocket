@@ -55,8 +55,16 @@ static void rotate_ref(float *row,int K){ const float inv=1.0f/sqrtf((float)K);
     for(int k=0;k<K;k++) row[k]*=inv; }
 
 /* ---- version under test: NEON where available (mirror of ggml-rocket.cpp) ---- */
-static void fwht_simd(float *v,int n){
-    for(int len=1;len<n;len<<=1) for(int i=0;i<n;i+=len<<1){ int j=i;
+static void fwht_simd(float *v,int n){ int len0=1;
+#ifdef HAVE_NEON
+    if(n>=4){ for(int i=0;i<n;i+=4){ float32x4_t x=vld1q_f32(v+i);   /* stages 1 and 2 in register */
+            float32x4_t e=vtrn1q_f32(x,x),o=vtrn2q_f32(x,x);
+            float32x4_t y=vtrn1q_f32(vaddq_f32(e,o),vsubq_f32(e,o));
+            float32x4_t lo=vcombine_f32(vget_low_f32(y),vget_low_f32(y)),hi=vcombine_f32(vget_high_f32(y),vget_high_f32(y));
+            vst1q_f32(v+i,vcombine_f32(vget_low_f32(vaddq_f32(lo,hi)),vget_low_f32(vsubq_f32(lo,hi)))); }
+        len0=4; }
+#endif
+    for(int len=len0;len<n;len<<=1) for(int i=0;i<n;i+=len<<1){ int j=i;
 #ifdef HAVE_NEON
         if(len>=4) for(;j+4<=i+len;j+=4){ float32x4_t a=vld1q_f32(v+j),b=vld1q_f32(v+j+len);
             vst1q_f32(v+j,vaddq_f32(a,b)); vst1q_f32(v+j+len,vsubq_f32(a,b)); }

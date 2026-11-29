@@ -482,6 +482,26 @@ static void test_rotate_prev(void) {
     CHECK(same, "Paley rotation bit-identical to the previous form, K 960/3840/7680/15360");
 }
 
+// The FWHT's in-register first stages against the scalar butterflies.
+static void test_fwht(void) {
+    printf("-- FWHT: the in-register first stages against scalar butterflies\n");
+    bool same = true;
+    for (int n = 1; n <= 8192; n *= 2) {
+        std::vector<float> a = rk_test_rows(1, n < 64 ? 64 : n, 0), b;
+        a.resize((size_t)n);
+        b = a;
+        rk_fwht(a.data(), n);
+        for (int len = 1; len < n; len <<= 1)
+            for (int i = 0; i < n; i += len << 1)
+                for (int j = i; j < i + len; j++) {
+                    const float x = b[(size_t)j], y = b[(size_t)(j + len)];
+                    b[(size_t)j] = x + y; b[(size_t)(j + len)] = x - y;
+                }
+        same &= memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    }
+    CHECK(same, "bit-identical at every length 1-8192");
+}
+
 // The row converters against ggml's per-element functions: every fp16 and bf16 pattern, and the
 // f32 values on both sides of each fp16 rounding and range boundary. A NaN must stay a NaN.
 static void test_row_converters(void) {
@@ -1028,6 +1048,7 @@ int main(void) {
     test_h60();
     test_convert_fanout();
     test_rotate_prev();
+    test_fwht();
     test_row_converters();
     test_act_memo();
     test_breaker();
