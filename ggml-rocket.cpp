@@ -2805,26 +2805,41 @@ static bool rk76_ksplit(int Ktot, std::vector<int> * out) {
 // It is OFF by default: per-axis input scales at this entry are a coin flip, better on
 // every per-GEMM norm and 38x worse end to end on one model of two, and that measurement
 // was taken on K=1536 projections rather than on `ffn_down`.
+//
+// Rows fan out over the big-core pool (rk_rows_fanout) in two passes, because the per-tensor
+// scale is a maximum over every row: rotate and take each chunk's maximum, reduce, quantize.
+// A maximum does not depend on the order it is taken in and the quantize is per element, so
+// the codes and the scale are bit-identical to the serial loop's at any chunk count
+// (ROCKET_CONVERT_THREADS=1 runs that loop).
 static int rk76_quant_act(const float * src, int8_t * dst, int64_t M, int64_t K,
                           float * a_scale, float * rot, int64_t src_stride = 0,
                           bool per_row = false) {
-    float amax = 0.0f;
     if (src_stride <= 0) src_stride = K;
-    for (int64_t m = 0; m < M; m++) {
-        float * r = rot + m * K;
-        for (int64_t k = 0; k < K; k++) r[k] = src[m * src_stride + k];
-        if (rk76_rotate(r, (int)K) < 0) return -1;
-        const float rmax = rk_amax_row(r, K);
-        if (rmax > amax) amax = rmax;
-        if (per_row) {
-            const float s = (rmax > 0.0f) ? rmax / 127.0f : 1.0f, inv = 1.0f / s;
-            rk_q8_row(r, dst + m * K, K, inv);
-            a_scale[m] = s;
+    const int nc = rk_rows_chunks(M);
+    std::vector<float> camax((size_t)nc, 0.0f);
+    std::atomic<bool>  failed(false);
+    rk_rows_fanout(nc, M, [&](int c, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1 && !failed.load(std::memory_order_relaxed); m++) {
+            float * r = rot + m * K;
+            memcpy(r, src + m * src_stride, (size_t)K * sizeof(float));
+            if (rk76_rotate(r, (int)K) < 0) { failed.store(true, std::memory_order_relaxed); return; }
+            const float rmax = rk_amax_row(r, K);
+            if (rmax > camax[c]) camax[c] = rmax;
+            if (per_row) {
+                const float s = (rmax > 0.0f) ? rmax / 127.0f : 1.0f, inv = 1.0f / s;
+                rk_q8_row(r, dst + m * K, K, inv);
+                a_scale[m] = s;
+            }
         }
-    }
+    });
+    if (failed.load()) return -1;
     if (per_row) return 0;
+    float amax = 0.0f;
+    for (float v : camax) if (v > amax) amax = v;
     const float s = (amax > 0.0f) ? amax / 127.0f : 1.0f, inv = 1.0f / s;
-    rk_q8_row(rot, dst, M * K, inv);
+    rk_rows_fanout(nc, M, [&](int, int64_t m0, int64_t m1) {
+        rk_q8_row(rot + m0 * K, dst + m0 * K, (m1 - m0) * K, inv);
+    });
     for (int64_t m = 0; m < M; m++) a_scale[m] = s;
     return 0;
 }
@@ -2860,11 +2875,12 @@ static int rk76_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
 // `f` is caller-owned [N] scratch. It is a parameter rather than a local because the K-split
 // calls this once per chunk, so a local would be one allocation per chunk per matmul.
 //
-// The loops below are deliberately NOT vectorized. Lane-wise `v * f[n]` would be the same
-// sequence of products and so bit-identical -- the constraint recorded here is on the
-// expression ORDER, not on the width -- but this function's reproducibility is the property
-// every accuracy arm on this route is read against, so a rewrite of it wants a measurement
-// on the part first, not a plausibility argument.
+// The per-element expressions below are deliberately not rewritten into lanes by hand: this
+// function's reproducibility is the property every accuracy arm on this route is read
+// against, and the constraint is on the expression ORDER. Rows fan out over the big-core pool
+// (rk_rows_fanout), which changes no expression -- a row reads its own codes and scale -- so
+// the output is bit-identical to the serial loop's, and the saturation count is a sum of
+// integers.
 static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
                          const float * a_scale, const float * b_scale, const float * scale_n,
                          uint64_t * sat_elems, bool acc, bool per_row_scale, float * f) {
@@ -2875,7 +2891,8 @@ static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
     // standard error and so not a real accuracy change, but it is a gratuitous one, and it
     // costs the shipped path its bit-for-bit reproducibility across builds — which is the
     // property every arm on this route is read against.
-    uint64_t sat = 0;
+    std::atomic<uint64_t> sat_total(0);
+    const int nc = rk_rows_chunks(M);
     if (!per_row_scale) {
         // The shipped path, expression-for-expression. Do NOT fold this into the per-row
         // loop below with a[m] == a_scale[0]: fp32 is not associative and `-ffp-contract`
@@ -2886,46 +2903,54 @@ static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
         // the shipped path its bit-for-bit reproducibility across builds, which is the
         // property every arm on this route is read against.
         for (int64_t n = 0; n < N; n++) f[n] = a_scale[0] * b_scale[n] / scale_n[n];
-        for (int64_t m = 0; m < M; m++) {
+        rk_rows_fanout(nc, M, [&](int, int64_t m0, int64_t m1) {
+            uint64_t sat = 0;
+            for (int64_t m = m0; m < m1; m++) {
+                const int8_t * srow = src + m * N;
+                float * drow = dst + m * N;
+                if (acc) {
+                    for (int64_t n = 0; n < N; n++) {
+                        const int v = srow[n];
+                        if (v >= 127 || v <= -127) sat++;
+                        drow[n] += (float)v * f[n];
+                    }
+                } else {
+                    for (int64_t n = 0; n < N; n++) {
+                        const int v = srow[n];
+                        if (v >= 127 || v <= -127) sat++;
+                        drow[n] = (float)v * f[n];
+                    }
+                }
+            }
+            sat_total.fetch_add(sat, std::memory_order_relaxed);
+        });
+        if (sat_elems) *sat_elems += sat_total.load();
+        return;
+    }
+    for (int64_t n = 0; n < N; n++) f[n] = b_scale[n] / scale_n[n];
+    rk_rows_fanout(nc, M, [&](int, int64_t m0, int64_t m1) {
+        uint64_t sat = 0;
+        for (int64_t m = m0; m < m1; m++) {
             const int8_t * srow = src + m * N;
             float * drow = dst + m * N;
+            const float a = a_scale[m];
             if (acc) {
                 for (int64_t n = 0; n < N; n++) {
                     const int v = srow[n];
                     if (v >= 127 || v <= -127) sat++;
-                    drow[n] += (float)v * f[n];
+                    drow[n] += (float)v * a * f[n];
                 }
             } else {
                 for (int64_t n = 0; n < N; n++) {
                     const int v = srow[n];
                     if (v >= 127 || v <= -127) sat++;
-                    drow[n] = (float)v * f[n];
+                    drow[n] = (float)v * a * f[n];
                 }
             }
         }
-        if (sat_elems) *sat_elems += sat;
-        return;
-    }
-    for (int64_t n = 0; n < N; n++) f[n] = b_scale[n] / scale_n[n];
-    for (int64_t m = 0; m < M; m++) {
-        const int8_t * srow = src + m * N;
-        float * drow = dst + m * N;
-        const float a = a_scale[m];
-        if (acc) {
-            for (int64_t n = 0; n < N; n++) {
-                const int v = srow[n];
-                if (v >= 127 || v <= -127) sat++;
-                drow[n] += (float)v * a * f[n];
-            }
-        } else {
-            for (int64_t n = 0; n < N; n++) {
-                const int v = srow[n];
-                if (v >= 127 || v <= -127) sat++;
-                drow[n] = (float)v * a * f[n];
-            }
-        }
-    }
-    if (sat_elems) *sat_elems += sat;
+        sat_total.fetch_add(sat, std::memory_order_relaxed);
+    });
+    if (sat_elems) *sat_elems += sat_total.load();
 }
 
 // One bootstrap pass: run the entry at `scale_n` and read each column's largest |C8| back

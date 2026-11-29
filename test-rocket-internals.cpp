@@ -629,6 +629,127 @@ static void test_quant_weights(void) {
     }
 }
 
+// The RK3576 route's host passes against the serial loops they were, verbatim.
+static void rk_test_ref_rk76_quant(const float * src, int8_t * dst, int64_t M, int64_t K,
+                                   float * a_scale, float * rot, int64_t stride, bool per_row) {
+    float amax = 0.0f;
+    for (int64_t m = 0; m < M; m++) {
+        float * r = rot + m * K;
+        for (int64_t k = 0; k < K; k++) r[k] = src[m * stride + k];
+        rk76_rotate(r, (int)K);
+        const float rmax = rk_amax_row(r, K);
+        if (rmax > amax) amax = rmax;
+        if (per_row) {
+            const float s = (rmax > 0.0f) ? rmax / 127.0f : 1.0f, inv = 1.0f / s;
+            rk_q8_row(r, dst + m * K, K, inv);
+            a_scale[m] = s;
+        }
+    }
+    if (per_row) return;
+    const float s = (amax > 0.0f) ? amax / 127.0f : 1.0f, inv = 1.0f / s;
+    rk_q8_row(rot, dst, M * K, inv);
+    for (int64_t m = 0; m < M; m++) a_scale[m] = s;
+}
+static uint64_t rk_test_ref_rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
+                                         const float * a_scale, const float * b_scale,
+                                         const float * scale_n, bool acc, bool per_row_scale, float * f) {
+    uint64_t sat = 0;
+    if (!per_row_scale) {
+        for (int64_t n = 0; n < N; n++) f[n] = a_scale[0] * b_scale[n] / scale_n[n];
+        for (int64_t m = 0; m < M; m++) {
+            const int8_t * srow = src + m * N;
+            float * drow = dst + m * N;
+            for (int64_t n = 0; n < N; n++) {
+                const int v = srow[n];
+                if (v >= 127 || v <= -127) sat++;
+                if (acc) drow[n] += (float)v * f[n]; else drow[n] = (float)v * f[n];
+            }
+        }
+        return sat;
+    }
+    for (int64_t n = 0; n < N; n++) f[n] = b_scale[n] / scale_n[n];
+    for (int64_t m = 0; m < M; m++) {
+        const int8_t * srow = src + m * N;
+        float * drow = dst + m * N;
+        const float a = a_scale[m];
+        for (int64_t n = 0; n < N; n++) {
+            const int v = srow[n];
+            if (v >= 127 || v <= -127) sat++;
+            if (acc) drow[n] += (float)v * a * f[n]; else drow[n] = (float)v * a * f[n];
+        }
+    }
+    return sat;
+}
+static void test_rk76_host(void) {
+    printf("-- RK3576 route: the fanned host passes against their serial forms\n");
+    rk_build_H60();
+    bool q_ok = true, d_ok = true;
+    for (int64_t M : { (int64_t)1, (int64_t)63, (int64_t)64, (int64_t)129, (int64_t)517 }) {
+        for (int64_t K : { (int64_t)1536, (int64_t)2048 })
+            for (bool per_row : { false, true }) {
+                const int64_t stride = K + 512, K0 = 256;          // a chunk out of a wider row
+                const std::vector<float> a = rk_test_rows(M, stride, 0);
+                std::vector<int8_t> q0((size_t)(M * K)), q1((size_t)(M * K), 99);
+                std::vector<float> s0((size_t)M), s1((size_t)M, -1.0f), r0((size_t)(M * K)), r1((size_t)(M * K));
+                rk_test_ref_rk76_quant(a.data() + K0, q0.data(), M, K, s0.data(), r0.data(), stride, per_row);
+                q_ok &= rk76_quant_act(a.data() + K0, q1.data(), M, K, s1.data(), r1.data(), stride, per_row) == 0
+                     && q0 == q1 && memcmp(s0.data(), s1.data(), s0.size() * sizeof(float)) == 0;
+            }
+        const int64_t N = 97;
+        std::vector<int8_t> c((size_t)(M * N));
+        for (auto & v : c) v = (int8_t)lrintf(rk_test_rand() * 128.0f < -128.0f ? -128.0f : rk_test_rand() * 127.6f);
+        std::vector<float> as((size_t)M), bs((size_t)N), sn((size_t)N), f0((size_t)N), f1((size_t)N);
+        for (auto & v : as) v = fabsf(rk_test_rand()) + 1e-3f;
+        for (auto & v : bs) v = fabsf(rk_test_rand()) + 1e-3f;
+        for (auto & v : sn) v = fabsf(rk_test_rand()) + 1e-3f;
+        for (bool acc : { false, true })
+            for (bool per_row : { false, true }) {
+                std::vector<float> d0((size_t)(M * N));
+                for (auto & v : d0) v = rk_test_rand();
+                std::vector<float> d1 = d0;
+                uint64_t sat1 = 5;
+                const uint64_t sat0 = rk_test_ref_rk76_dequant(c.data(), d0.data(), M, N, as.data(), bs.data(),
+                                                               sn.data(), acc, per_row, f0.data());
+                rk76_dequant(c.data(), d1.data(), M, N, as.data(), bs.data(), sn.data(), &sat1, acc, per_row, f1.data());
+                d_ok &= sat1 == sat0 + 5 && memcmp(d0.data(), d1.data(), d0.size() * sizeof(float)) == 0;
+            }
+    }
+    CHECK(q_ok, "rotate and quantize: codes and scales bit-identical, per tensor and per row, strided");
+    CHECK(d_ok, "dequantize: values bit-identical and saturation counts equal, all four forms");
+
+    // The memo: the second projection of one call takes the first one's conversion.
+    const int64_t M = 65, K = 1536;
+    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * gctx = ggml_init(ip);
+    ggml_tensor * x = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, M);
+    std::vector<float> xa = rk_test_rows(M, K, 0), rot((size_t)(M * K));
+    x->data = xa.data();
+    ggml_backend_rocket_context c;
+    c.graph_epoch = 1;
+    const int8_t * q = nullptr, * q2 = nullptr; const float * s = nullptr, * s2 = nullptr;
+    auto act = [&](int64_t K0, int64_t Kc, bool row, const int8_t ** qo, const float ** so) {
+        return rk76_act(&c, x, M, K, K0, Kc, row, rot.data(), qo, so) == 0;
+    };
+    auto redone = [&](int64_t K0, int64_t Kc, bool row) {
+        std::vector<int8_t> want((size_t)(M * Kc)); std::vector<float> ws((size_t)M), wr((size_t)(M * Kc));
+        rk_test_ref_rk76_quant(xa.data() + K0, want.data(), M, Kc, ws.data(), wr.data(), K, row);
+        if (!c.act_memo.q.empty()) c.act_memo.q[0] ^= 0x55;
+        const int8_t * qq = nullptr; const float * ss = nullptr;
+        return act(K0, Kc, row, &qq, &ss) && memcmp(qq, want.data(), want.size()) == 0
+            && memcmp(ss, ws.data(), ws.size() * sizeof(float)) == 0;
+    };
+    CHECK(redone(0, K, false), "a first conversion equals the serial one");
+    CHECK(act(0, K, false, &q, &s) && act(0, K, false, &q2, &s2) && q == q2 && s == s2
+              && !redone(0, K, false), "the same activation in the same call is served from the memo");
+    c.act_memo.src = nullptr;
+    CHECK(act(0, K, false, &q, &s) && redone(0, K, true), "the per-row scale form converts afresh");
+    CHECK(act(0, K, false, &q, &s) && redone(512, 512, false), "another chunk of the same activation converts afresh");
+    CHECK(act(0, K, false, &q, &s), "the whole activation again");
+    c.graph_epoch++;
+    CHECK(redone(0, K, false), "the next graph_compute call converts afresh");
+    ggml_free(gctx);
+}
+
 // The int8 route's activation memo (rk_int8_act): a later projection reading the same src1
 // in the same graph_compute call gets the codes already made; anything else converts afresh.
 static void test_act_memo(void) {
@@ -1158,6 +1279,7 @@ int main(void) {
     test_fwht();
     test_row_converters();
     test_quant_weights();
+    test_rk76_host();
     test_act_memo();
     test_breaker();
     test_repacked_sources();
