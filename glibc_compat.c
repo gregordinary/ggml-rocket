@@ -73,7 +73,7 @@ unsigned long long __isoc23_strtoull(const char *nptr, char **endptr, int base) 
 // flag a negative argument WOULD call sqrtf, which is this function, so the build refuses
 // it. GCC reads the builtin as a self-call before it expands it and warns of infinite
 // recursion; the generated code is `fsqrt s0, s0; ret` on aarch64 (sqrtss on x86-64).
-#if defined(__GNUC__) && !defined(__clang__) && !defined(__NO_MATH_ERRNO__)
+#if !defined(__NO_MATH_ERRNO__)   // GCC and Clang both define it under the flag
 #error "glibc_compat.c needs -fno-math-errno: its sqrtf must not call sqrtf"
 #endif
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12

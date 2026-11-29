@@ -332,9 +332,9 @@ is required for a CPU baseline at full speed.
 
 The CMake options are:
 
-- `-DGGML_ROCKET_NATIVE_FP16=OFF`. By default the convert kernels are compiled for the RK3588
-  `armv8.2-a+fp16` baseline. The `.so` then stops with `SIGILL` on a core without FP16, such as
-  the RK3576's. Turn this OFF for a portable `.so` with scalar convert kernels.
+- `-DGGML_ROCKET_NATIVE_FP16=ON`. Compiles the backend for the RK3588's `armv8.2-a+fp16` baseline.
+  By default the `.so` runs on any AArch64 core, the RK3576's included, with the same NEON convert
+  kernels. Built ON, it stops with `SIGILL` on an ARMv8.0 core such as the RK3576's A72.
 - `-DGGML_ROCKET_DIAGNOSTICS=ON`. Compiles in the per-op recompute and trace diagnostics that
   [API.md](API.md#diagnostics) lists, which the production `.so` leaves out.
 - `-DGGML_ROCKET_PORTABLE_GLIBC=ON`. Lets the `.so` load on an older glibc and libstdc++, as

@@ -50,18 +50,17 @@
 #include <cerrno>
 #include <climits>
 
-// NEON FP16 vectorization of the backend convert kernels. The A76 does the
-// f32<->f16 conversion and the abs/max scan 4 lanes/instr; the scalar kernels were
-// measured instruction-bound (~8.8 ns/elem pack, ~1 GB/s -- far under LPDDR5), so
-// this is real headroom, not a memory wall. Gated on the FP16 *vector* arithmetic
-// feature (RK3588 A76+A55 are armv8.2-a+fp16; CMake passes -march=armv8.2-a+fp16).
-// Scalar fallback below keeps non-ARM dev-box builds (and any core without the
-// feature) correct and compilable.
-// -DROCKET_NO_NEON_CONVERT forces the scalar path (for the arch-flag-vs-SIMD A/B):
-// it keeps -march=armv8.2-a+fp16 (so ggml_fp32_to_fp16 still uses the hardware vcvt,
-// not the software table) but disables the NEON intrinsics. Isolates SIMD width from
-// hardware-vs-software conversion. Default build leaves it undefined.
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(ROCKET_NO_NEON_CONVERT)
+// NEON vectorization of the backend convert kernels. The A76 does the f32<->f16
+// conversion and the abs/max scan 4 lanes/instr; the scalar kernels were measured
+// instruction-bound (~8.8 ns/elem pack, ~1 GB/s -- far under LPDDR5), so this is real
+// headroom, not a memory wall. These kernels compute in f32 and only CONVERT to and from
+// f16 (FCVTN / FCVTL), which is base AArch64, so they need no ARMv8.2 fp16 arithmetic and
+// run on the RK3576's A72s as they do on the RK3588's A76s. Keep it that way: a vmulq_f16
+// or vaddq_f16 here would put the baseline back.
+// Scalar fallback below keeps non-ARM dev-box builds correct and compilable.
+// -DROCKET_NO_NEON_CONVERT forces the scalar path, for an A/B. Default build leaves it
+// undefined.
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(ROCKET_NO_NEON_CONVERT)
 #include <arm_neon.h>
 #define ROCKET_NEON_FP16 1
 #pragma message("rocket: NEON FP16 convert kernels ENABLED")
@@ -3812,7 +3811,8 @@ static int rocket_dequant_threads(void) {
 // reuse on return (no async work outlives run()). run() is serialized, so concurrent
 // callers (an in-process multi-instance pool) take turns -- each turn already uses every
 // worker, so this is correct core usage, not contention. Intentionally never destroyed
-// (workers reclaimed at process exit) to avoid static-destruction-order hazards.
+// (workers reclaimed at process exit) to avoid static-destruction-order hazards; the DL module
+// is linked -z nodelete, so a host's dlclose does not unmap the text the workers run in.
 class rocket_dequant_pool {
 public:
     explicit rocket_dequant_pool(int nthreads) : n_(nthreads < 1 ? 1 : nthreads) {

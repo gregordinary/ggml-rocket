@@ -143,6 +143,12 @@ if(GGML_ROCKET_DL)
     # GGML_BACKEND_DL selects the dlopen entry-point path; ggml_backend_init keeps
     # default visibility (no -fvisibility=hidden) so the loader can dlsym it.
     target_compile_definitions(ggml-rocket PRIVATE GGML_BACKEND_DL)
+    # The host-convert pool's worker threads live for the life of the process, inside this
+    # module's text, so the module must never be unmapped: a host's ggml_backend_unload
+    # dlcloses it, and an unmapped worker faults when it next wakes. DF_1_NODELETE makes that
+    # dlclose a no-op. Joining the pool from a destructor instead would hang a forked child,
+    # whose copy of the pool has no threads, and would race a graph still running at exit.
+    target_link_options(ggml-rocket PRIVATE "LINKER:-z,nodelete")
     target_include_directories(ggml-rocket PRIVATE ${_ggml_inc} ${_ggml_src})
     target_link_libraries(ggml-rocket PRIVATE
         ${GGML_LIB} ${GGML_BASE_LIB} rocketnpu::rocketnpu)
@@ -320,22 +326,19 @@ if(GGML_ROCKET_STRICT_ABI)
     target_compile_definitions(ggml-rocket PRIVATE GGML_ROCKET_STRICT_ABI)
 endif()
 
-# The backend convert kernels (rocket_pack_activations / rocket_unpack_output) use NEON
-# FP16 vector intrinsics gated on __ARM_FEATURE_FP16_VECTOR_ARITHMETIC. Default aarch64
-# gcc targets armv8-a, which does NOT define that macro -> the kernels silently fall back
-# to scalar. RK3588 cores (A76 + A55) are all armv8.2-a+fp16, so by default request that
-# baseline. This BAKES IN an armv8.2-a+fp16 assumption: the resulting .so emits FP16 vector
-# ops and will SIGILL on an older aarch64 core that lacks them. The library targets RK3588,
-# where this always holds; set -DGGML_ROCKET_NATIVE_FP16=OFF to build a portable
-# (scalar-convert) .so for a different aarch64 target.
-option(GGML_ROCKET_NATIVE_FP16 "Build the convert kernels for the armv8.2-a+fp16 (RK3588) baseline; OFF = portable scalar" ON)
+# The backend's NEON kernels compute in fp32 and only convert to and from fp16, which base
+# AArch64 does, so the default build carries no -march and one .so runs on every part: the
+# RK3588's armv8.2-a+fp16 cores and the RK3576's armv8.0 A72s. ON raises the whole
+# translation unit to the RK3588 baseline instead. It changes no kernel, and the resulting
+# .so stops with SIGILL on an ARMv8.0 core (its std::atomic operations become ARMv8.1 ones).
+option(GGML_ROCKET_NATIVE_FP16 "Compile the backend for the RK3588's armv8.2-a+fp16 baseline (an RK3588-only .so)" OFF)
 if(GGML_ROCKET_NATIVE_FP16 AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag("-march=armv8.2-a+fp16" GGML_ROCKET_HAS_ARMV82_FP16)
     if(GGML_ROCKET_HAS_ARMV82_FP16)
         target_compile_options(ggml-rocket PRIVATE -march=armv8.2-a+fp16)
     else()
-        message(WARNING "ggml-rocket: compiler rejects -march=armv8.2-a+fp16; "
-            "the convert kernels fall back to scalar (slower, still correct).")
+        message(WARNING "ggml-rocket: compiler rejects -march=armv8.2-a+fp16; building for "
+            "the default AArch64 baseline.")
     endif()
 endif()
