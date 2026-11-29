@@ -799,6 +799,53 @@ static void test_fa_rows(void) {
     CHECK(split, "a walk split into any chunk count up to the pool's width covers every row, identically");
 }
 
+// The MoE handler off-device: every expert falls back, and a ragged row count neither shrinks
+// nor re-zeroes the scratch. The fp16 route's row count climbs the native route's ladder.
+static void test_moe_scratch(void) {
+    printf("-- MUL_MAT_ID host scratch across ragged experts\n");
+    bool rung = true;
+    for (int g : { 4, 16, 64 }) {
+        int prev = 0;
+        for (int M = 1; M <= 5000; M++) {
+            const int r = rk_moe_rung(g, M);
+            rung &= r >= M && r % 4 == 0 && r >= prev && r >= g && (M <= g || r * 2 <= M * 3 + 8);
+            prev = r;
+        }
+    }
+    CHECK(rung, "the row ladder: at least M, a multiple of 4, monotone, at most 1.5x and a round-up");
+
+    const int K = 64, N = 64, n_expert = 4, n_used = 1, n_tokens = 130;
+    ggml_init_params ip = { (size_t)8 << 20, nullptr, false };
+    ggml_context * g = ggml_init(ip);
+    ggml_tensor * as  = ggml_new_tensor_3d(g, GGML_TYPE_F32, K, N, n_expert);
+    ggml_tensor * b   = ggml_new_tensor_3d(g, GGML_TYPE_F32, K, n_used, n_tokens);
+    ggml_tensor * ids = ggml_new_tensor_2d(g, GGML_TYPE_I32, n_used, n_tokens);
+    ggml_tensor * dst = ggml_mul_mat_id(g, as, b, ids);
+    for (int64_t i = 0; i < ggml_nelements(as); i++) ((float *)as->data)[i] = rk_test_rand();
+    for (int64_t i = 0; i < ggml_nelements(b);  i++) ((float *)b->data)[i]  = rk_test_rand();
+    // Experts get 100, 5, 24 and 1 rows: large, small, medium, smallest.
+    for (int t = 0; t < n_tokens; t++)
+        ((int32_t *)ids->data)[t] = t < 100 ? 0 : t < 105 ? 1 : t < 129 ? 2 : 3;
+    ggml_backend_rocket_context c;
+    c.stream_failed = true;                              // no device: straight to the fallback
+    c.brk_mt.skip   = 1000;
+    const int rc = ggml_backend_rocket_mul_mat_id(&c, dst);
+    bool right = rc == 0;
+    for (int t = 0; right && t < n_tokens; t++) {
+        const int e = ((int32_t *)ids->data)[t];
+        for (int n = 0; n < N; n++) {
+            double want = 0;
+            for (int k = 0; k < K; k++)
+                want += (double)((float *)as->data)[((size_t)e * N + n) * K + k] * (double)((float *)b->data)[(size_t)t * K + k];
+            right &= fabs(want - (double)((float *)dst->data)[(size_t)t * N + n]) <= 1e-4;
+        }
+    }
+    CHECK(right && c.n_cpu_fallbacks == n_expert, "with both breakers open every expert runs on the CPU, correctly");
+    CHECK(c.moe_Af32.size() >= (size_t)100 * K && c.moe_Cf32.size() >= (size_t)100 * N,
+          "the smaller experts after the largest leave the buffers at its size");
+    ggml_free(g);
+}
+
 // The int8 route's activation memo (rk_int8_act): a later projection reading the same src1
 // in the same graph_compute call gets the codes already made; anything else converts afresh.
 static void test_act_memo(void) {
@@ -1330,6 +1377,7 @@ int main(void) {
     test_quant_weights();
     test_rk76_host();
     test_fa_rows();
+    test_moe_scratch();
     test_act_memo();
     test_breaker();
     test_repacked_sources();

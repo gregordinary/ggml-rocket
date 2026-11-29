@@ -163,14 +163,14 @@ Qwen3-30B-A3B's 17.28 GiB is. [The expert budget](#the-expert-budget) gives the 
 
 ### Expert routes
 
-An expert reaches the NPU by one of two [routes](README.md#terms), and only the
-[native-quant](README.md#terms) route is faster than leaving the experts on the CPU:
+An expert reaches the NPU by one of two [routes](README.md#terms), and the
+[native-quant](README.md#terms) route is the faster one:
 
 - The fp16 dequant route (`ROCKET_MOE_NATIVE=0`) dequantizes each expert weight to fp16 on the
   host every micro-batch. A MoE layer has `n_expert` times as many distinct weights as a dense
-  layer, each amortized over only the rows routed to it. The dequantization therefore costs more
-  than the GEMM saves. On gpt-oss-20b it measures 4.59 t/s at `pp512` and 10.18 at `pp2048`, below the
-  experts-on-CPU baseline. The default placement never claims it.
+  layer, each amortized over only the rows routed to it. On DeepSeek-V2-Lite `Q4_K_M` at `pp512`
+  the route runs at 38.1-38.9 t/s, 1.48x the experts-on-CPU baseline's 26.0 and 0.67x the
+  native-quant route's 53.6-58.7 [HW sweep 2026-11-29]. The default placement never claims it.
 - The native-quant route (`ROCKET_MOE_NATIVE`, on by default) converts a GGUF-quantized expert
   once into int8 codes held [resident](README.md#terms) in NPU buffers. Each call then quantizes
   only the activation, per `(row, K-group)`. An F16 expert always takes the fp16 route, because it
@@ -304,7 +304,8 @@ Both models therefore pass 28 shapes and stay within 32 [HW sweep 2026-11-24].
 The native-quant route's gain needs nearly the whole expert stack resident, and below that the
 loss is a cliff. A streamed expert costs a dequantization that does not shrink with its row
 count, while a resident expert's GEMM does. The streamed remainder's share of prefill time
-therefore grows as the prefill shortens: 12% of `pp2048` and 43% of `pp512`.
+therefore grows as the prefill shortens: 12% of `pp2048` and 43% of `pp512`. Those shares were
+measured on a slower form of the fp16 dequant route, so today's loss is smaller [expected].
 
 > [!NOTE]
 > A residency percentage is not a cost percentage. On the build that first held experts resident

@@ -639,9 +639,9 @@ struct ggml_backend_rocket_context {
     // routes every expert gate/up/down GEMM through GGML_OP_MUL_MAT_ID; the handler
     // buckets (slot,token) rows by expert id, runs each expert's [M_e,K]x[N,K]^T on the
     // NPU (resident int8 codes on the native-quant route; a streamed expert is dequantized
-    // to fp16 like the dense path and fanned across worker fds via rocket_matmul_fp16_mt),
-    // and scatters the rows back. All buffers grow-only (high-water
-    // mark), fully overwritten before read, so reuse is bit-identical to a fresh
+    // to fp16 like the dense path and fanned across the streaming context's worker fds),
+    // and scatters the rows back. All buffers grow-only (rk_scratch),
+    // fully overwritten before read, so reuse is bit-identical to a fresh
     // allocation. Only touched by graph_compute (serial per backend).
     std::vector<float>       moe_Af32;    // gathered [M_e,K] f32 activations (per expert)
     std::vector<ggml_fp16_t> moe_A16;     // packed [Mp_e,K] fp16 activations
@@ -3646,6 +3646,43 @@ static int ggml_backend_rocket_mul_mat_bf16(
 // ===========================================================================
 // Resident int8 / int4 matmul paths (weight held in NPU tile BOs)
 // ===========================================================================
+// One fp16 GEMM, C[Mp,N] = A[Mp,K] * B[N,K]^T, for the dense streaming route and the MoE fp16
+// route. Prefer the streaming context (persistent fds + per-shape resident scratch BOs, B
+// re-packed per call). It also shares the A-pack across workers. On a miss (disabled, a driver
+// error, an open breaker) drop to the per-call mt path, which opens its own fds. Returns the
+// last attempt's status, <0 with nothing attempted when both breakers are open; *tried_mt says
+// whether the per-call path ran, which is what the caller's error line reports on.
+static int rk_fp16_gemm(ggml_backend_rocket_context * ctx, int Mp, int K, int N,
+                        const ggml_fp16_t * A16, const ggml_fp16_t * Bp, ggml_fp16_t * C16,
+                        bool * tried_mt) {
+    static const int no_stream = rocket_knob_int("ROCKET_NO_STREAM", 0);
+    int rc = -1;
+    *tried_mt = false;
+    if (!no_stream && !ctx->stream_failed && rk_breaker_allow(ctx->brk_stream)) {
+        if (!ctx->stream) {
+            ctx->stream = rocket_stream_create(ctx->n_threads);
+            if (!ctx->stream) ctx->stream_failed = true;
+        }
+        if (ctx->stream) {
+            rc = rocket_matmul_fp16_stream(ctx->stream, Mp, K, N,
+                    reinterpret_cast<const _Float16 *>(A16),
+                    reinterpret_cast<const _Float16 *>(Bp),
+                    reinterpret_cast<_Float16 *>(C16));
+            rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
+        }
+    }
+    if (rc != 0 && rk_breaker_allow(ctx->brk_mt)) {
+        *tried_mt = true;
+        rc = rocket_matmul_fp16_mt(Mp, K, N,
+                reinterpret_cast<const _Float16 *>(A16),
+                reinterpret_cast<const _Float16 *>(Bp),
+                reinterpret_cast<_Float16 *>(C16),
+                ctx->n_threads);
+        rk_breaker_note(ctx->brk_mt, rc, "fp16 per-call");
+    }
+    return rc;
+}
+
 // RESIDENT int8 path. Defined later (the madvise reclaim, reused here to drop
 // the F16 source once the int8 tiles are resident).
 static bool   rocket_prepack_madvise_on(void);
@@ -5177,36 +5214,8 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                 }
             }
 
-            // Prefer the streaming context (persistent fds + per-shape resident
-            // scratch BOs, B re-packed per call). It also shares the A-pack across
-            // workers. On miss (disabled, cache full, or driver error) drop to the
-            // per-call mt path; on its failure, to a CPU matmul.
-            static const int no_stream = rocket_knob_int("ROCKET_NO_STREAM", 0);
-
-            int rc = -1;
-            if (!no_stream && !ctx->stream_failed && rk_breaker_allow(ctx->brk_stream)) {
-                if (!ctx->stream) {
-                    ctx->stream = rocket_stream_create(ctx->n_threads);
-                    if (!ctx->stream) ctx->stream_failed = true;
-                }
-                if (ctx->stream) {
-                    rc = rocket_matmul_fp16_stream(ctx->stream, (int)Mp, (int)K, (int)N,
-                            reinterpret_cast<const _Float16 *>(A16),
-                            reinterpret_cast<const _Float16 *>(Bp),
-                            reinterpret_cast<_Float16 *>(C16));
-                    rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
-                }
-            }
             bool tried_mt = false;
-            if (rc != 0 && rk_breaker_allow(ctx->brk_mt)) {
-                tried_mt = true;
-                rc = rocket_matmul_fp16_mt((int)Mp, (int)K, (int)N,
-                        reinterpret_cast<const _Float16 *>(A16),
-                        reinterpret_cast<const _Float16 *>(Bp),
-                        reinterpret_cast<_Float16 *>(C16),
-                        ctx->n_threads);
-                rk_breaker_note(ctx->brk_mt, rc, "fp16 per-call");
-            }
+            const int rc = rk_fp16_gemm(ctx, (int)Mp, (int)K, (int)N, A16, Bp, C16, &tried_mt);
             if (rc != 0) {
                 // Don't abort the process: degrade this slice to a correct CPU
                 // matmul so llama.cpp/whisper.cpp keep running. Computed
@@ -6811,23 +6820,24 @@ static void rk_moe_preflight_set_workers(int n_workers) {
 static inline uint64_t rk_moe_slot_key(int Mb, int K, int N) {
     return ((uint64_t)(uint32_t)Mb << 42) | ((uint64_t)(uint32_t)K << 21) | (uint32_t)N;
 }
+// The ladder itself: the smallest rung at or above M, from a granule g (a power of two >= 4,
+// see the env reader). The fp16 route's GEMM takes it too.
+static inline int rk_moe_rung(int g, int M) {
+    if (M <= g) return g;
+    for (int p = g; p <= (1 << 22); p *= 2) {
+        // The 1.5x rung between p and 2p, rounded up onto the planners' M%4 rule. That
+        // rounding is load-bearing at a small granule: at g=4 the raw rung would be 6, which
+        // the resident int8 planner refuses (-1) and the expert would silently fall back to
+        // fp16.
+        const int mid = (p + p / 2 + 3) & ~3;
+        if (M <= mid)   return mid;
+        if (M <= p * 2) return p * 2;
+    }
+    return (M + 3) & ~3;                            // absurd M: still M%4-legal
+}
 static int rocket_moe_bucket_m(ggml_backend_rocket_context * ctx, int M, int K, int N) {
     if (ctx->moe_m_granule == 0) ctx->moe_m_granule = rocket_moe_m_bucket_env();
-    const int g = ctx->moe_m_granule;              // a power of two >= 4 (see the env reader)
-
-    int Mb = g;
-    if (M > g) {
-        Mb = (M + 3) & ~3;                          // absurd M: fall through, still M%4-legal
-        for (int p = g; p <= (1 << 22); p *= 2) {
-            // The 1.5x rung between p and 2p, rounded up onto the resident int8 planner's
-            // M%4 rule. That rounding is load-bearing at a small granule: at g=4 the raw rung
-            // would be 6, which the planner refuses (-1) and the expert would silently fall
-            // back to fp16.
-            const int mid = (p + p / 2 + 3) & ~3;
-            if (M <= mid)   { Mb = mid;   break; }
-            if (M <= p * 2) { Mb = p * 2; break; }
-        }
-    }
+    const int Mb = rk_moe_rung(ctx->moe_m_granule, M);
 
     // Track the distinct (M,K,N) slots we have asked librocketnpu for. Purely diagnostic now
     // that the ladder bounds them -- but warn once if we ever near its 32-slot table. Past it the
@@ -6977,8 +6987,8 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
     // context's grow-only scratch: the codes are consumed by the pack below (which scatters
     // them into the resident NPU BOs) and then dropped, so only the scales are kept.
     const char * W_src = (const char *)as->data + (size_t)e * as->nb[2];
-    ctx->moe_ingest_codes.resize((size_t)N * K);
-    ctx->moe_ingest_scales.resize((size_t)N * nG);
+    rk_scratch(ctx->moe_ingest_codes, (size_t)N * K);
+    rk_scratch(ctx->moe_ingest_scales, (size_t)N * nG);
     const double t_ingest = rocket_now_ms();
     if (!rocket_moe_ingest_int8(W_src, as->type, N, K, group,
                                 ctx->moe_ingest_codes.data(), ctx->moe_ingest_scales.data())) {
@@ -7174,14 +7184,13 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
     const size_t nb_b_tok  = b->nb[2];    // stride over b's token dim
     const size_t nb_d_slot = dst->nb[1];  // stride over dst's slot dim
     const size_t nb_d_tok  = dst->nb[2];  // stride over dst's token dim
-    const int    nth       = ctx->n_threads;
 
     // Scatter one expert's [M_e,N] fp16 result (undoing the per-row activation
     // scale, with the weight's pre-scale folded into it) into each row's dst[:, slot, tok].
-    auto scatter_fp16 = [&](const ggml_fp16_t * C16, int64_t r0, int64_t M_e) {
+    auto scatter_fp16 = [&](const ggml_fp16_t * C16, const float * scales, int64_t r0, int64_t M_e) {
         for (int64_t r = 0; r < M_e; r++) {
             float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
-            rk_unpack_row(C16 + (size_t)r * N, drow, N, ctx->moe_scales[r]);
+            rk_unpack_row(C16 + (size_t)r * N, drow, N, scales[r]);
         }
     };
     // Scatter a [M_e,N] f32 CPU-fallback result (no scale; computed from raw inputs).
@@ -7229,12 +7238,15 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
         // gather this expert's M_e input rows into a dense [M_e,K] f32 tile (both routes
         // consume it: the native one quantizes it, the fp16 one packs it)
         const double t_gather = prof ? rocket_now_ms() : 0.0;
-        ctx->moe_Af32.resize((size_t)M_e * K);
+        // Every buffer below is grow-only (rk_scratch): the router hands each expert a different
+        // M_e, and a plain resize() would shrink the vector for a small expert and zero the tail
+        // again for the next large one, a write of bytes that are then written a second time.
+        float * Af32 = rk_scratch(ctx->moe_Af32, (size_t)M_e * K);
         for (int64_t r = 0; r < M_e; r++) {
             const int64_t i11 = slot[r0 + r] % ne11;   // b's slot (broadcast when ne11==1)
             const int64_t i12 = tok[r0 + r];
             const float * src = (const float *)((const char *)b->data + i12 * nb_b_tok + i11 * nb_b_slot);
-            memcpy(ctx->moe_Af32.data() + (size_t)r * K, src, (size_t)K * sizeof(float));
+            memcpy(Af32 + (size_t)r * K, src, (size_t)K * sizeof(float));
         }
         if (prof) g_moeprof.gather += rocket_now_ms() - t_gather;
 
@@ -7252,16 +7264,14 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                 // fixed-size resident-scratch table from filling. Pad rows quantize to zero
                 // and contribute nothing; their output rows are computed and discarded.
                 const int Mb = rocket_moe_bucket_m(ctx, (int)M_e, (int)K, (int)N);
-                ctx->moe_qA.resize((size_t)Mb * K);
-                ctx->moe_a_scale.resize((size_t)Mb * nG);
-                ctx->moe_Cgw.resize((size_t)Mb * N);
+                int8_t * qA      = rk_scratch(ctx->moe_qA, (size_t)Mb * K);
+                float  * a_scale = rk_scratch(ctx->moe_a_scale, (size_t)Mb * nG);
+                float  * Cgw     = rk_scratch(ctx->moe_Cgw, (size_t)Mb * N);
                 if (Mb > M_e) {   // the scratch is reused across experts -> clear the pad
-                    memset(ctx->moe_qA.data() + (size_t)M_e * K, 0, (size_t)(Mb - M_e) * K);
-                    std::fill(ctx->moe_a_scale.begin() + (size_t)M_e * nG,
-                              ctx->moe_a_scale.begin() + (size_t)Mb  * nG, 1.0f);
+                    memset(qA + (size_t)M_e * K, 0, (size_t)(Mb - M_e) * K);
+                    std::fill(a_scale + (size_t)M_e * nG, a_scale + (size_t)Mb * nG, 1.0f);
                 }
-                rocket_quant_act_int8_grouped(ctx->moe_Af32.data(), ctx->moe_qA.data(),
-                                              M_e, K, group, ctx->moe_a_scale.data());
+                rocket_quant_act_int8_grouped(Af32, qA, M_e, K, group, a_scale);
 
                 // The primitive applies a_scale[m,g]*b_scale[n,g] to each K-group's int32
                 // partial INSIDE the readback loop the integer partials already force, and
@@ -7270,8 +7280,8 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                 // avoids (+0.6% as fused, vs the ~2.8ms a separate pass was projected at).
                 const double t_gemm = prof ? rocket_now_ms() : 0.0;
                 const int rc = rocket_matmul_int8_prepacked_gw(
-                        ctx->i8_dev, Mb, (int)K, (int)N, ctx->moe_qA.data(),
-                        ctx->moe_a_scale.data(), rw->b_scale.data(), ctx->moe_Cgw.data(), rw->w);
+                        ctx->i8_dev, Mb, (int)K, (int)N, qA,
+                        a_scale, rw->b_scale.data(), Cgw, rw->w);
                 rk_breaker_note(ctx->brk_i8, rc, "MoE resident int8");
                 if (prof) {
                     g_moeprof.gemm += rocket_now_ms() - t_gemm;
@@ -7283,12 +7293,9 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                     // Faithfulness probe (ROCKET_MOE_COSINE=1): one expert per op, rotating,
                     // against the fp64 CPU reference. See rocket_moe_cosine_on.
                     if (cos_probe && e == cos_expert) {
-                        ctx->moe_Cf32.resize((size_t)M_e * N);
-                        rocket_cpu_matmul_slice(ctx->moe_Af32.data(), (const void *)W_src, wt,
-                                                ctx->moe_Cf32.data(), M_e, N, K);
-                        const double c = rocket_cosine_f32(ctx->moe_Cgw.data(),
-                                                           ctx->moe_Cf32.data(),
-                                                           (size_t)M_e * N);
+                        float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
+                        rocket_cpu_matmul_slice(Af32, (const void *)W_src, wt, Cf32, M_e, N, K);
+                        const double c = rocket_cosine_f32(Cgw, Cf32, (size_t)M_e * N);
                         if (!g_moecos_armed) { atexit(rocket_moecos_dump); g_moecos_armed = 1; }
                         g_moecos.sum += c;
                         if (c < g_moecos.min) g_moecos.min = c;
@@ -7300,7 +7307,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                         if ((g_moecos.n % 24) == 0) rocket_moecos_dump();
                     }
                     const double t_sc = prof ? rocket_now_ms() : 0.0;
-                    scatter_f32(ctx->moe_Cgw.data(), r0, M_e);   // first M_e rows; pad discarded
+                    scatter_f32(Cgw, r0, M_e);   // first M_e rows; pad discarded
                     if (prof) g_moeprof.scatter += rocket_now_ms() - t_sc;
                     continue;
                 }
@@ -7329,12 +7336,14 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
             if (prof) { g_moeprof.fp16 += rocket_now_ms() - t_fp16; g_moeprof.fp16_gemms++; }
         });
 
-        const int64_t Mp = rocket_pad_m((int)M_e);   // driver needs M%4; pad rows = 0
-        ctx->moe_A16.resize((size_t)Mp * K);
+        // The streaming context caches scratch BOs per (M,K,N), so the row count goes up the
+        // native route's ladder here too: a distinct M per expert would allocate a slot per call.
+        const int64_t Mp = rk_moe_rung(rocket_moe_m_bucket_env(), (int)M_e);   // %4; pad rows = 0
+        ggml_fp16_t * A16 = rk_scratch(ctx->moe_A16, (size_t)Mp * K);
         if (Mp > M_e)   // clear the pad rows (moe_A16 is reused, so they may be stale)
-            memset(ctx->moe_A16.data() + (size_t)M_e * K, 0, (size_t)(Mp - M_e) * K * sizeof(ggml_fp16_t));
-        ctx->moe_scales.resize((size_t)M_e);
-        rocket_pack_activations(ctx->moe_Af32.data(), ctx->moe_A16.data(), M_e, K, ctx->moe_scales.data());
+            memset(A16 + (size_t)M_e * K, 0, (size_t)(Mp - M_e) * K * sizeof(ggml_fp16_t));
+        float * scales = rk_scratch(ctx->moe_scales, (size_t)M_e);
+        rocket_pack_activations(Af32, A16, M_e, K, scales);
 
         // expert weight slice [N,K]: F16 zero-copy, else dequant->fp16 (F32/BF16/quant), under
         // the pre-scale when the op declares an accumulator below F16
@@ -7343,46 +7352,43 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
         if (w_is_f16) {
             Bp = (const ggml_fp16_t *)W_src;
         } else {
-            ctx->moe_B16.resize((size_t)N * K);
+            ggml_fp16_t * B16 = rk_scratch(ctx->moe_B16, (size_t)N * K);
             const bool ok = prescale
-                ? rocket_weight_to_fp16_pow2(W_src, wt, N, K, ctx->moe_B16.data(), &w_pow2)
-                : rocket_weight_to_fp16(W_src, wt, N, K, ctx->moe_B16.data());
+                ? rocket_weight_to_fp16_pow2(W_src, wt, N, K, B16, &w_pow2)
+                : rocket_weight_to_fp16(W_src, wt, N, K, B16);
             if (ok) {
-                Bp = ctx->moe_B16.data();
+                Bp = B16;
             } else {
                 // undecodable weight (supports_op gates the types, so this is defensive):
                 // CPU-fallback this expert straight from the raw weight.
-                ctx->moe_Cf32.resize((size_t)M_e * N);
+                float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
                 ctx->n_cpu_fallbacks++;
-                rocket_cpu_matmul_slice(ctx->moe_Af32.data(), (const void *)W_src, wt,
-                                        ctx->moe_Cf32.data(), M_e, N, K);
-                scatter_f32(ctx->moe_Cf32.data(), r0, M_e);
+                rocket_cpu_matmul_slice(Af32, (const void *)W_src, wt, Cf32, M_e, N, K);
+                scatter_f32(Cf32, r0, M_e);
                 continue;
             }
         }
 
         // NPU GEMM: C[Mp,N] = A[Mp,K] * Bp[N,K]^T, N fanned across the worker fds.
-        ctx->moe_C16.resize((size_t)Mp * N);
-        int rc = rocket_matmul_fp16_mt((int)Mp, (int)K, (int)N,
-                     reinterpret_cast<const _Float16 *>(ctx->moe_A16.data()),
-                     reinterpret_cast<const _Float16 *>(Bp),
-                     reinterpret_cast<_Float16 *>(ctx->moe_C16.data()),
-                     nth);
+        ggml_fp16_t * C16 = rk_scratch(ctx->moe_C16, (size_t)Mp * N);
+        bool tried_mt = false;
+        const int rc = rk_fp16_gemm(ctx, (int)Mp, (int)K, (int)N, A16, Bp, C16, &tried_mt);
         if (rc != 0) {
             // Degrade this expert to a correct CPU matmul (from the original f32
             // inputs, ignoring the scaled A16) rather than aborting the graph.
-            GGML_LOG_ERROR("%s: rocket_matmul_fp16_mt failed (%d) expert=%lld M_e=%lld K=%lld N=%lld"
-                           " -> CPU fallback for this expert\n",
-                           __func__, rc, (long long)e, (long long)M_e, (long long)K, (long long)N);
-            ctx->moe_Cf32.resize((size_t)M_e * N);
+            // An expert the open breakers sent here directly was already announced.
+            if (tried_mt)
+                GGML_LOG_ERROR("%s: the fp16 GEMM failed (%d) expert=%lld M_e=%lld K=%lld N=%lld"
+                               " -> CPU fallback for this expert\n",
+                               __func__, rc, (long long)e, (long long)M_e, (long long)K, (long long)N);
+            float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
             ctx->n_cpu_fallbacks++;
-            rocket_cpu_matmul_slice(ctx->moe_Af32.data(), (const void *)W_src, wt,
-                                    ctx->moe_Cf32.data(), M_e, N, K);
-            scatter_f32(ctx->moe_Cf32.data(), r0, M_e);
+            rocket_cpu_matmul_slice(Af32, (const void *)W_src, wt, Cf32, M_e, N, K);
+            scatter_f32(Cf32, r0, M_e);
             continue;
         }
-        rk_fold_pow2(ctx->moe_scales.data(), M_e, w_pow2);
-        scatter_fp16(ctx->moe_C16.data(), r0, M_e);
+        rk_fold_pow2(scales, M_e, w_pow2);
+        scatter_fp16(C16, scales, r0, M_e);
     }
     ctx->route_ops["moe"]++;   // an expert that fell back counts in n_cpu_fallbacks instead
     return 0;
