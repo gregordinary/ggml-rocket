@@ -213,6 +213,24 @@ static int test_moe_ledger_child(void) {
     CHECK(g_moe_pf.ram_used == 0 && g_moe_pf.src_used == 0 && g_moe_pf.iova_used == 0
               && g_moe_pf.live == 0,
           "every claimed copy is returned when the last backend is freed");
+
+    // Dense resident int8 weights share the experts' IOVA windows: they get what the reserved
+    // stacks leave, and what they hold counts against the next stack. Both small stacks fit the
+    // RAM budget here, so the window is the only thing that can decline one.
+    CHECK(rk_moe_preflight_dense_admits(g_moe_pf.iova * 2), "no reservation, nothing to protect from a dense weight");
+    CHECK(rk_moe_preflight_admit("s1", SK, SN, SE, (int)G, ssrc, nullptr, 0), "a small stack is reserved");
+    const size_t need = (size_t)SE * SN * SK;
+    const size_t left = g_moe_pf.iova - g_moe_pf.iova_used;
+    CHECK(rk_moe_preflight_dense_admits(left) && !rk_moe_preflight_dense_admits(left + 1),
+          "a dense weight is admitted into the window the reserved stacks leave, and no further");
+    rk_moe_preflight_dense_charge(left - need + 1);
+    CHECK(!rk_moe_preflight_admit("s2", SK, SN, SE, (int)G, ssrc, nullptr, 0)
+              && g_moe_pf.ram_used + g_moe_pf.src_used + need + (size_t)SE * ssrc < g_moe_pf.ram,
+          "a stack the dense weights leave one byte too little window for is declined");
+    rk_moe_preflight_dense_release(1);
+    CHECK(rk_moe_preflight_admit("s3", SK, SN, SE, (int)G, ssrc, nullptr, 0), "with that byte back, the same stack fits");
+    rk_moe_preflight_dense_release(left - need);
+    CHECK(g_moe_pf.dense_i8 == 0, "released dense bytes return to the window");
     return g_fails;
 }
 

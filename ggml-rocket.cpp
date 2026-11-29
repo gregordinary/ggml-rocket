@@ -2332,6 +2332,9 @@ static void   rocket_meminfo_read(const char * const * fields, size_t * out, int
 static bool   rocket_parse_mb_budget(const char * name, const char * e, size_t * out_bytes);   // defined below (init)
 static size_t rocket_auto_budget_reserve(void);                            // defined below (init)
 static void   rk_moe_preflight_close(const std::unordered_map<std::string, int> & claims);   // defined below (MoE pre-flight)
+static bool   rk_moe_preflight_dense_admits(size_t bytes);
+static void   rk_moe_preflight_dense_charge(size_t bytes);
+static void   rk_moe_preflight_dense_release(size_t bytes);
 
 // ROCKET_NO_ACT_REUSE=1 converts the int8 route's activation on every call (rk_int8_act), the
 // A/B baseline for the memo. Read once.
@@ -3728,6 +3731,7 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
             w = it->second.w; b_scale = it->second.b_scale.data();   // reuse across M
         } else {                              // genuine shape/hadamard change: re-pack
             rocket_i8_ctx * dev = ctx->i8_dev;
+            rk_moe_preflight_dense_release(it->second.bytes);
             rk_cache_evict(ctx->i8_rwcache, it, ctx->i8_resident_bytes,
                            [dev](rocket_i8_resident & e) { rocket_i8_weights_free(dev, e.w); });
         }
@@ -3739,7 +3743,8 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         // from the packed weight after the fact (rocket_i8_weights_bytes) and used
         // for the running total, so the cap tracks the true NPU-BO footprint.
         const size_t est = (size_t)N * K + (size_t)N * sizeof(float);
-        if (!rk_int8_budget_admits(ctx, ctx->i8_resident_bytes, est))
+        if (!rk_int8_budget_admits(ctx, ctx->i8_resident_bytes, est)
+            || !rk_moe_preflight_dense_admits(est))
             return -1;                        // over budget -> fp16 streams this weight
 
         // quantize (+rotate) the weight to host int8 ONCE; the resident pack
@@ -3768,6 +3773,7 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         auto & slot = (ctx->i8_rwcache[key] = std::move(e));
         rw_guard.dismiss();
         ctx->i8_resident_bytes += resident_bytes;
+        rk_moe_preflight_dense_charge(resident_bytes);
         w = slot.w; b_scale = slot.b_scale.data();
         if (rocket_debug_on())
             GGML_LOG_DEBUG("[int8-resident] +%-22s N=%6d K=%6d had=%d  resident=%zuMB\n",
@@ -5673,6 +5679,7 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
     }
     if (ctx->i8_dev) {   // resident int8 weights hold BOs on the ctx fds -> free first
         for (auto & kv : ctx->i8_rwcache)   rocket_i8_weights_free(ctx->i8_dev, kv.second.w);
+        rk_moe_preflight_dense_release(ctx->i8_resident_bytes);
         for (auto & kv : ctx->moe_i8_cache) rocket_i8_weights_free(ctx->i8_dev, kv.second.w);
         rocket_i8_ctx_free(ctx->i8_dev);
     }
@@ -6545,6 +6552,7 @@ struct rk_moe_preflight {
                                 // buffer, charged once, whether or not a stack is placed
     bool   all_src   = false;   // resolved with the budgets
     std::unordered_set<const void *> src_bufs;   // weight buffers already charged
+    size_t dense_i8  = 0;       // dense resident int8 BO bytes: they share i8_dev's windows
     int    n_workers = 0;       // published by the backend at init / set_n_threads
     int    live      = 0;       // live rocket backends; the ledger clears when this hits 0
     bool   announced = false;   // the "budget reached" line is printed once
@@ -6654,7 +6662,7 @@ static bool rk_moe_preflight_admit(const std::string & key, int64_t K, int64_t N
     const size_t ram_need = codes_need + (g_moe_pf.all_src ? 0 : src_need);
     const bool fits_ram  = !g_moe_pf.ram
                          || g_moe_pf.ram_used + g_moe_pf.src_used + ram_need <= g_moe_pf.ram;
-    const bool fits_iova = g_moe_pf.iova_used + iova_need <= g_moe_pf.iova;
+    const bool fits_iova = g_moe_pf.iova_used + g_moe_pf.dense_i8 + iova_need <= g_moe_pf.iova;
     const bool ok        = fits_ram && fits_iova;
     rk_moe_stack st;
     if (ok) {
@@ -6717,7 +6725,7 @@ static int rk_moe_preflight_claim(const std::string & key) {
     const size_t src_need  = st.copies ? 0 : st.src;
     const bool   fits_ram  = !g_moe_pf.ram || g_moe_pf.ram_used + g_moe_pf.src_used
                                               + st.codes + src_need <= g_moe_pf.ram;
-    const bool   fits_iova = g_moe_pf.iova_used + st.iova <= g_moe_pf.iova;
+    const bool   fits_iova = g_moe_pf.iova_used + g_moe_pf.dense_i8 + st.iova <= g_moe_pf.iova;
     if (!fits_ram || !fits_iova) return RK_MOE_REFUSED;
     g_moe_pf.ram_used  += st.codes;
     g_moe_pf.src_used  += src_need;
@@ -6762,6 +6770,25 @@ static void rk_moe_preflight_close(const std::unordered_map<std::string, int> & 
     for (const auto & kv : claims)
         if (kv.second == RK_MOE_CLAIMED) rk_moe_preflight_release_locked(kv.first);
     if (g_moe_pf.live > 0) g_moe_pf.live--;
+}
+// The dense resident int8 weights (ROCKET_INT8_RESIDENT) live in the same i8_dev as the experts,
+// so in the same per-fd IOVA windows, and they are packed lazily while the expert stacks are
+// reserved up front. Admitting a dense weight into window a stack has reserved would fail that
+// stack's own ingest later, half resident -- the loss the pre-flight exists to prevent -- so a
+// dense weight takes only what the reservations leave, and the rest of the dense weights stream
+// on fp16. Before any stack has been judged there is no reservation to protect.
+static bool rk_moe_preflight_dense_admits(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_moe_pf.mu);
+    return !g_moe_pf.frozen || !g_moe_pf.iova_used
+        || g_moe_pf.iova_used + g_moe_pf.dense_i8 + bytes <= g_moe_pf.iova;
+}
+static void rk_moe_preflight_dense_charge(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_moe_pf.mu);
+    g_moe_pf.dense_i8 += bytes;
+}
+static void rk_moe_preflight_dense_release(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_moe_pf.mu);
+    g_moe_pf.dense_i8 -= bytes < g_moe_pf.dense_i8 ? bytes : g_moe_pf.dense_i8;
 }
 // A worker count set through the public API after init. No effect once the budgets are
 // frozen (the first supports_op), which is the same "call before graph compute" contract
