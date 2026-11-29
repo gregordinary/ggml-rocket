@@ -255,7 +255,7 @@ passes left grow with `K`, which is the likely cause of int8's smaller lead at 8
 rate at `pp512` on the table's four 3-9 B models. The rotation and the int8 quantization and
 dequantization run on the host for every matmul, spread over the A76 cores
 (`ROCKET_CONVERT_THREADS`). Matmuls in one scheduler split that read the same activation convert it
-once. On Qwen3.5-9B the threads raise the rotated route's rate 1.15-1.17x and the unrotated
+once, on the int4 and RK3576 routes too. On Qwen3.5-9B the threads raise the rotated route's rate 1.15-1.17x and the unrotated
 route's 1.02-1.04x, with unchanged output. On that model the rotation also brings the perplexity
 cost from +2.83% to +0.97% ([MODELS.md](MODELS.md#int8-w8a8)).
 

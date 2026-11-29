@@ -331,9 +331,9 @@ template <int QMAX>
 static bool rk_test_act_case(int64_t M, int64_t K, bool had) {
     const std::vector<float> a = rk_test_rows(M, K, 0);
     std::vector<int8_t> q0((size_t)(M * K)), q1((size_t)(M * K), 99);
-    std::vector<float>  s0((size_t)M), s1((size_t)M, -1.0f), tmp((size_t)K);
+    std::vector<float>  s0((size_t)M), s1((size_t)M, -1.0f), tmp;
     rk_test_ref_act<QMAX>(a.data(), q0.data(), M, K, s0.data(), had);
-    if (had) { if (rk_quant_act_had<QMAX>(a.data(), q1.data(), M, K, s1.data(), tmp.data()) != 0) return false; }
+    if (had) { if (rk_quant_act_had<QMAX>(a.data(), q1.data(), M, K, s1.data(), tmp) != 0) return false; }
     else     { rk_quant_act<QMAX>(a.data(), q1.data(), M, K, s1.data()); }
     return q0 == q1 && memcmp(s0.data(), s1.data(), s0.size() * sizeof(float)) == 0;
 }
@@ -678,6 +678,27 @@ static void test_act_memo(void) {
     x->data = xb.data();
     CHECK(reconverted(x, true, r), "the same tensor at another data pointer converts afresh");
     x->data = xa.data();
+
+    // The int4 forms share the memo and not each other's entries.
+    auto int4 = [&](int group, const int8_t ** qo, const float ** so) {
+        return rk_int_act(&c, x, RK_ACT_INT4, M, Mp, K, true, group, qo, so) == 0;
+    };
+    std::vector<int8_t> r4((size_t)Mp * K, 0), rg((size_t)Mp * K, 0);
+    std::vector<float> s4((size_t)M), t((size_t)K);
+    rk_test_ref_act<7>(xa.data(), r4.data(), M, K, s4.data(), true);
+    const int group = 128, nG = (int)(K / group);
+    std::vector<float> sg((size_t)Mp * nG, 1.0f);
+    for (int64_t m = 0; m < M; m++)
+        rk_quant_int4_grouped_row(xa.data(), GGML_TYPE_F32, rg.data(), m, K, group, nG, true, sg.data(), t.data());
+    CHECK(int4(0, &q, &s) && memcmp(q, r4.data(), r4.size()) == 0 && memcmp(s, s4.data(), s4.size() * sizeof(float)) == 0,
+          "int4 after int8 on the same src1 converts afresh, and is the serial rotated quant");
+    CHECK(int4(group, &q, &s) && memcmp(q, rg.data(), rg.size()) == 0 && memcmp(s, sg.data(), sg.size() * sizeof(float)) == 0,
+          "group-wise int4 converts afresh: the serial codes, pad rows zero, pad scales one");
+    CHECK(int4(group, &q2, &s2) && q2 == q && s2 == s, "a second group-wise call is served from the memo");
+    c.act_memo.q[0] ^= 0x55;
+    CHECK(int4(64, &q, &s) && int4(group, &q, &s) && memcmp(q, rg.data(), rg.size()) == 0,
+          "another group size displaces it");
+    CHECK(reconverted(x, true, r), "int8 after int4 converts afresh");
     ggml_free(gctx);
 }
 

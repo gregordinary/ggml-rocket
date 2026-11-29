@@ -314,17 +314,28 @@ static inline void rk_breaker_note(rk_breaker & b, int rc, const char * route) {
                 route, b.fails, rc, b.skip);
 }
 
-// The RK3588 int8 route's last converted activation: its codes and per-row scales, and the
-// key they are valid for. rk_int8_act fills and reads it; src == nullptr means empty.
+// An integer route's last converted activation: its codes and scales, and the key they are
+// valid for. rk_int_act (RK3588 int8 and int4) and rk76_act (RK3576) fill and read it;
+// src == nullptr means empty. The routes are separate opt-ins, and `form` keeps their keys
+// apart all the same.
+enum rk_act_form { RK_ACT_INT8, RK_ACT_INT4, RK_ACT_RK3576_TENSOR, RK_ACT_RK3576_ROW };
 struct rk_act_memo {
     const ggml_tensor * src   = nullptr;   // the activation tensor the codes were made from
     const void *        data  = nullptr;   // its data pointer then
     uint64_t            epoch = 0;         // the graph_compute call they belong to
+    rk_act_form         form  = RK_ACT_INT8;
     int64_t             M = 0, K = 0;
+    int64_t             K0 = 0;            // first column (the RK3576 K-split; 0 elsewhere)
     int                 Mp = 0;
+    int                 group = 0;         // K-group of the group-wise int4 form; 0 = per row
     bool                had = false;       // rotated
     std::vector<int8_t> q;                 // [Mp,K]; pad rows zero
-    std::vector<float>  s;                 // [Mp]; pad entries unread
+    std::vector<float>  s;                 // [Mp] or [Mp*nG]; pad entries 1
+
+    bool holds(const rk_act_memo & k) const {
+        return src && src == k.src && data == k.data && epoch == k.epoch && form == k.form
+            && M == k.M && K == k.K && K0 == k.K0 && Mp == k.Mp && group == k.group && had == k.had;
+    }
 };
 
 // The fixed int8 weight budget ROCKET_INT8_CACHE_MB had before its auto default, and the floor
@@ -377,18 +388,17 @@ struct ggml_backend_rocket_context {
     std::vector<ggml_fp16_t> scratch_C16;    // [Mp, N or sum N] fp16 output
     std::vector<ggml_fp16_t> scratch_A16;    // [Mp,K] packed activation; PAD ROWS must be cleared
     std::vector<float>       scratch_scales; // [M] per-row activation scale
-    // The integer family -- one-shot and resident int8, one-shot and resident int4, RK3576:
-    std::vector<int8_t>      scratch_qA;     // [Mp,K] quantized activation; PAD ROWS must be cleared
-    std::vector<float>       scratch_ascale; // [Mp] per-tensor or per-row activation scale
-    std::vector<float>       scratch_rot;    // [K] or [M,K] rotation workspace (Hadamard)
+    // The integer family -- one-shot and resident int8, one-shot and resident int4, RK3576.
+    // Their codes and scales are act_memo's, below:
+    std::vector<float>       scratch_rot;    // [chunks,K] or [M,K] rotation workspace (Hadamard)
     std::vector<int32_t>     scratch_C32;    // [Mp,N] int32 accumulator readback (RK3588)
     std::vector<float>       scratch_Cf;     // [Mp,N] f32 readback (int4 group-wise)
     std::vector<int8_t>      scratch_C8;     // [M,N] int8 readback (RK3576)
     std::vector<float>       scratch_dqf;    // [N] per-column dequant factors (RK3576)
     std::vector<ggml_fp16_t> rk76_prof_h16;  // [M,Kc] ROCKET_RK3576_PROF_CVT16's conversion target
-    // The RK3588 int8 route's activation, held for the rest of one graph_compute call so the
-    // projections that share an input convert it once (rk_int8_act). graph_epoch counts the
-    // calls; graph_compute bumps it on entry, which retires the memo of the previous one.
+    // An integer route's activation, held for the rest of one graph_compute call so the
+    // projections that share an input convert it once (rk_int_act, rk76_act). graph_epoch counts
+    // the calls; graph_compute bumps it on entry, which retires the memo of the previous one.
     rk_act_memo act_memo;
     uint64_t    graph_epoch = 0;
     // Keyed on the STABLE logical weight name, NOT src0->data. ggml-backend-sched
@@ -2143,24 +2153,22 @@ static int rk_hadamard_rotate_blocks(float *row, int K) {
 // Return 0, or <0 if a row's K exceeds the rotation bound (caller -> CPU fallback).
 //
 // The activation form runs on every call, so its rows fan out over the big-core pool
-// (rk_rows_fanout). Chunk 0 rotates in the caller's `tmp` (the calling thread is blocked
-// in the pool meanwhile, or IS chunk 0 when the call runs inline); every other chunk in its
-// own K floats. The H_60 table is built before the fan-out, so no worker waits on its
-// once-flag. Each row's rotation and quantization read that row alone, so the codes and
-// scales are bit-identical to the serial loop's.
+// (rk_rows_fanout). Chunk c rotates in its own K floats of `rot`, the caller's grow-only
+// scratch, so a steady prefill allocates nothing here. The H_60 table is built before the
+// fan-out, so no worker waits on its once-flag. Each row's rotation and quantization read that
+// row alone, so the codes and scales are bit-identical to the serial loop's.
 template <int QMAX>
-static int rk_quant_act_had(const float * src, int8_t * dst,
-                            int64_t M, int64_t K, float * a_scale, float * tmp) {
+static int rk_quant_act_had(const float * src, int8_t * dst, int64_t M, int64_t K,
+                            float * a_scale, std::vector<float> & rot_scratch) {
     const bool prof = rocket_convprof_on();
     const double w0 = prof ? rocket_now_ms() : 0.0;
     if (!rk_ispow2((int)K)) rk_build_H60();
     const int nc = rk_rows_chunks(M);
+    float * tmp = rk_scratch(rot_scratch, (size_t)nc * K);
     std::vector<double> rot(prof ? (size_t)nc : 0, 0.0), qt(prof ? (size_t)nc : 0, 0.0);
     std::atomic<bool> failed(false);
     rk_rows_fanout(nc, M, [&](int c, int64_t m0, int64_t m1) {
-        std::vector<float> own;
-        float * t = tmp;
-        if (c > 0) { own.resize((size_t)K); t = own.data(); }
+        float * t = tmp + (size_t)c * K;
         double t0 = 0;
         for (int64_t m = m0; m < m1 && !failed.load(std::memory_order_relaxed); m++) {
             const float * row = src + m * K;
@@ -2225,9 +2233,9 @@ static int rk_quant_wt_had(const void * src, ggml_type ty, int8_t * dst,
     return 0;
 }
 
-static inline int rocket_quant_act_int8_had(const float * src, int8_t * dst,
-                                            int64_t M, int64_t K, float * a_scale, float * tmp) {
-    return rk_quant_act_had<127>(src, dst, M, K, a_scale, tmp);
+static inline int rocket_quant_act_int8_had(const float * src, int8_t * dst, int64_t M, int64_t K,
+                                            float * a_scale, std::vector<float> & rot_scratch) {
+    return rk_quant_act_had<127>(src, dst, M, K, a_scale, rot_scratch);
 }
 static inline int rocket_quant_wt_int8_had(const void * src, ggml_type t, int8_t * dst,
                                            int64_t N, int64_t K, float * b_scale,
@@ -2258,9 +2266,9 @@ static inline void rocket_quant_wt_int4(const void * src, ggml_type t, int8_t * 
                                         int64_t N, int64_t K, float * b_scale) {
     rk_quant_wt<7>(src, t, dst, N, K, b_scale);
 }
-static inline int rocket_quant_act_int4_had(const float * src, int8_t * dst,
-                                            int64_t M, int64_t K, float * a_scale, float * tmp) {
-    return rk_quant_act_had<7>(src, dst, M, K, a_scale, tmp);
+static inline int rocket_quant_act_int4_had(const float * src, int8_t * dst, int64_t M, int64_t K,
+                                            float * a_scale, std::vector<float> & rot_scratch) {
+    return rk_quant_act_had<7>(src, dst, M, K, a_scale, rot_scratch);
 }
 static inline int rocket_quant_wt_int4_had(const void * src, ggml_type t, int8_t * dst,
                                            int64_t N, int64_t K, float * b_scale) {
@@ -2332,10 +2340,32 @@ static bool rocket_act_reuse_on(void) {
     return v == 0;
 }
 
-// The RK3588 int8 route's activation, for its one-shot and its resident handler alike:
-// A[M,K] f32 -> codes [Mp,K] (pad rows zero) + per-row scales [Mp] (pad entries unread),
-// rotated when `had`. Returns 0 with *qA and *a_scale set, or <0 if the rotation refused K
-// (the caller falls back).
+// Is the activation `want` names the one the memo holds? Serves it if so. On a miss the memo is
+// emptied and re-keyed to `want`, its src still null: the caller converts into mm.q / mm.s and
+// sets mm.src = want.src once the conversion succeeded, so a refused fill leaves nothing behind.
+static bool rk_act_memo_lookup(ggml_backend_rocket_context * ctx, const rk_act_memo & want) {
+    rk_act_memo & mm = ctx->act_memo;
+    if (rocket_act_reuse_on() && mm.holds(want)) {
+        if (rocket_convprof_on()) { rocket_i8prof_arm(); g_i8prof.act_reused++; }
+        return true;
+    }
+    mm.src = nullptr;    mm.data = want.data; mm.epoch = want.epoch; mm.form  = want.form;
+    mm.M   = want.M;     mm.K    = want.K;    mm.K0    = want.K0;    mm.Mp    = want.Mp;
+    mm.group = want.group; mm.had = want.had;
+    return false;
+}
+static rk_act_memo rk_act_key(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
+                              rk_act_form form, int64_t M, int Mp, int64_t K) {
+    rk_act_memo k;
+    k.src = src1; k.data = src1->data; k.epoch = ctx->graph_epoch; k.form = form;
+    k.M = M; k.Mp = Mp; k.K = K;
+    return k;
+}
+
+// An RK3588 integer route's activation, for its one-shot and its resident handler alike:
+// A[M,K] f32 -> codes [Mp,K] (pad rows zero) + per-row scales [Mp], or [Mp*(K/group)] for the
+// group-wise int4 form (pad entries 1: the group-wise matmul reads them), rotated when `had`.
+// Returns 0 with *qA and *a_scale set, or <0 if the rotation refused K (the caller falls back).
 //
 // The projections that read one activation -- Q/K/V off the attention norm, gate/up off the
 // FFN norm -- would each convert (and rotate) it again; the fp16 route avoids that by fusing
@@ -2346,30 +2376,41 @@ static bool rocket_act_reuse_on(void) {
 // only their own dst, and ggml-alloc does not hand src1's memory to another tensor while a
 // consumer of src1 is still to run -- the invariant the fused group runner already reads
 // src1 under. The call's epoch is part of the key, so the next call's input cannot match,
-// even in a reused graph whose tensors keep their addresses. The memo is emptied before a
-// fill, so a refused fill leaves nothing behind.
+// even in a reused graph whose tensors keep their addresses.
+static int rk_int_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1, rk_act_form form,
+                      int64_t M, int Mp, int64_t K, bool had, int group,
+                      const int8_t ** qA, const float ** a_scale) {
+    rk_act_memo & mm = ctx->act_memo;
+    rk_act_memo want = rk_act_key(ctx, src1, form, M, Mp, K);
+    want.had = had; want.group = group;
+    if (!rk_act_memo_lookup(ctx, want)) {
+        const int64_t nG = group > 0 ? K / group : 1;
+        int8_t * q = rk_scratch(mm.q, (size_t)Mp * K);
+        float  * s = rk_scratch(mm.s, (size_t)Mp * nG);
+        if (Mp > M) memset(q + (size_t)M * K, 0, (size_t)(Mp - M) * K);
+        for (int64_t i = M * nG; i < (int64_t)Mp * nG; i++) s[i] = 1.0f;
+        const float * a = (const float *)src1->data;
+        std::vector<float> & rot = ctx->scratch_rot;
+        int rc = 0;
+        if (form == RK_ACT_INT8) {
+            if (had) rc = rocket_quant_act_int8_had(a, q, M, K, s, rot);
+            else     rocket_quant_act_int8(a, q, M, K, s);
+        } else if (group > 0) {
+            rc = rocket_quant_int4_grouped(a, GGML_TYPE_F32, q, M, K, group, had, s, rot);
+        } else {
+            if (had) rc = rocket_quant_act_int4_had(a, q, M, K, s, rot);
+            else     rocket_quant_act_int4(a, q, M, K, s);
+        }
+        if (rc < 0) return -1;
+        mm.src = src1;
+    }
+    *qA = mm.q.data(); *a_scale = mm.s.data();
+    return 0;
+}
 static int rk_int8_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
                        int64_t M, int Mp, int64_t K, bool had,
                        const int8_t ** qA, const float ** a_scale) {
-    rk_act_memo & mm = ctx->act_memo;
-    if (rocket_act_reuse_on() && mm.src == src1 && mm.data == src1->data
-        && mm.epoch == ctx->graph_epoch && mm.M == M && mm.Mp == Mp && mm.K == K
-        && mm.had == had) {
-        *qA = mm.q.data(); *a_scale = mm.s.data();
-        if (rocket_convprof_on()) { rocket_i8prof_arm(); g_i8prof.act_reused++; }
-        return 0;
-    }
-    mm.src = nullptr;
-    int8_t * q = rk_scratch(mm.q, (size_t)Mp * K);
-    float  * s = rk_scratch(mm.s, (size_t)Mp);
-    if (Mp > M) memset(q + (size_t)M * K, 0, (size_t)(Mp - M) * K);
-    if (had) { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-               if (rocket_quant_act_int8_had((const float *)src1->data, q, M, K, s, tmp) < 0) return -1; }
-    else     { rocket_quant_act_int8((const float *)src1->data, q, M, K, s); }
-    mm.src = src1; mm.data = src1->data; mm.epoch = ctx->graph_epoch;
-    mm.M = M; mm.Mp = Mp; mm.K = K; mm.had = had;
-    *qA = q; *a_scale = s;
-    return 0;
+    return rk_int_act(ctx, src1, RK_ACT_INT8, M, Mp, K, had, 0, qA, a_scale);
 }
 
 // W8A8 int8 matmul for one plain 2D static-weight GEMM, via the one-shot tiled
@@ -2534,9 +2575,9 @@ static int g_rk76_fe_armed = 0;
 // split K being its own row.
 //
 // `reuse` counts the calls whose activation is the previous call's (the same src1 tensor
-// and data): q, k and v read one activation and gate and up another, and the handler
-// rotates and quantizes it again on each of them. A reuse count says how much of
-// `quant+rot` is a repeat rather than a necessary pass.
+// and data): q, k and v read one activation and gate and up another. The activation memo
+// serves such a call without converting (rk76_act) when both are in one graph_compute call, so
+// `quant+rot` holds the conversions that were made; ROCKET_NO_ACT_REUSE=1 makes every one.
 //
 // `cvt16` is an ARM, not a term this route pays: with ROCKET_RK3576_PROF_CVT16=1 each
 // converged call also narrows its activation to fp16 (rk76_cvt16), the one host pass an
@@ -2785,6 +2826,27 @@ static int rk76_quant_act(const float * src, int8_t * dst, int64_t M, int64_t K,
     const float s = (amax > 0.0f) ? amax / 127.0f : 1.0f, inv = 1.0f / s;
     rk_q8_row(rot, dst, M * K, inv);
     for (int64_t m = 0; m < M; m++) a_scale[m] = s;
+    return 0;
+}
+
+// Chunk [K0, K0+Kc) of src1 as the RK3576 route's codes [M,Kc] and scales [M], converted or
+// served from this graph_compute call's memo: q, k and v read one activation and gate and up
+// another, and each would rotate and quantize it again. The memo holds one conversion, so it
+// serves an unsplit K; a split one's chunks displace each other and convert as before. Why it
+// cannot be stale is rk_int_act's argument. `rot` is the caller's [M,Kc] workspace.
+static int rk76_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1, int64_t M,
+                    int64_t Ktot, int64_t K0, int64_t Kc, bool per_row, float * rot,
+                    const int8_t ** qA, const float ** a_scale) {
+    rk_act_memo & mm = ctx->act_memo;
+    rk_act_memo want = rk_act_key(ctx, src1, per_row ? RK_ACT_RK3576_ROW : RK_ACT_RK3576_TENSOR,
+                                  M, (int)M, Kc);
+    want.K0 = K0; want.had = true;
+    if (!rk_act_memo_lookup(ctx, want)) {
+        if (rk76_quant_act((const float *)src1->data + K0, rk_scratch(mm.q, (size_t)M * Kc), M, Kc,
+                           rk_scratch(mm.s, (size_t)M), rot, Ktot, per_row) < 0) return -1;
+        mm.src = src1;
+    }
+    *qA = mm.q.data(); *a_scale = mm.s.data();
     return 0;
 }
 
@@ -3149,19 +3211,18 @@ static int ggml_backend_rocket_mul_mat_rk3576(
     // ---- scratch, sized for the WIDEST chunk and reused by all of them, and held on the
     // CONTEXT across calls (see rk_scratch). One sizing a call however K is cut, and after
     // the first call at a given shape the `valloc` bucket below is the resize's no-op rather
-    // than an mmap + fault + memset of M*Kmax + M*Kmax + M*N bytes.
+    // than an mmap + fault + memset of M*Kmax + M*N bytes. The codes and scales live in the
+    // activation memo (rk76_act), whose buffers are grow-only in the same way.
     //
     // There is no pad-row question on this part: M carries no constraint here, and
-    // rk76_quant_act writes all M rows of `rot`, `qA` and `a_scale` on both the per-tensor
-    // and the per-row branch.
+    // rk76_quant_act writes all M rows of `rot`, the codes and the scales on both the
+    // per-tensor and the per-row branch.
     const int fe_prof = rk76_prof_on();
     int kmax = 0;
     for (size_t c = 0; c < w.ch.size(); c++) if (w.ch[c].Kc > kmax) kmax = w.ch[c].Kc;
     double fet0 = RK76_FE_T0();
     float  * rot     = rk_scratch(ctx->scratch_rot, (size_t)M * kmax);
-    int8_t * qA      = rk_scratch(ctx->scratch_qA, (size_t)M * kmax);
     int8_t * C8      = rk_scratch(ctx->scratch_C8, (size_t)M * N);
-    float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)M);
     float  * dqf     = rk_scratch(ctx->scratch_dqf, (size_t)N);  // rk76_dequant's [N] scratch
     RK76_FE_ADD(valloc, fet0);
     if (fe_prof) g_rk76_fe.calls++;
@@ -3196,11 +3257,11 @@ static int ggml_backend_rocket_mul_mat_rk3576(
         rk76_shape_row * sh = (fe_prof && !calibrating) ? rk76_shape_row_for(M, q.Kc, N)
                                                         : nullptr;
 
-        // activations: chunk c's columns, rotated and quantized, every call
+        // activations: chunk c's columns, rotated and quantized, or this call's memo
         fet0 = RK76_FE_T0();
-        if (rk76_quant_act((const float *)src1->data + q.K0, qA, M, q.Kc,
-                           a_scale, rot, K, arow) < 0)
-            return -1;
+        const int8_t * qA      = nullptr;
+        const float  * a_scale = nullptr;
+        if (rk76_act(ctx, src1, M, K, q.K0, q.Kc, arow, rot, &qA, &a_scale) < 0) return -1;
         RK76_FE_ADDS(quant, fet0, sh);
 
         if (calibrating) {
@@ -3425,17 +3486,13 @@ static int ggml_backend_rocket_mul_mat_int4(
                     key.c_str(), N, K, (int)had, group, ctx->int4_resident_bytes >> 20);
     }
 
-    // ---- activations: always per call (cheap; M is small), int4 [Mp,K] out of reused
-    // context scratch. The quantizers write rows 0..M-1, so both the codes and the scales
-    // of the pad rows are re-established explicitly (codes 0, scale 1) rather than inherited.
-    int8_t * qA = rk_scratch(ctx->scratch_qA, (size_t)Mp * K);
-    if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
+    // ---- activations: int4 [Mp,K], converted per call or served from this graph_compute
+    // call's memo (rk_int_act). The pad rows' codes are 0 and their scales 1.
+    const int8_t * qA      = nullptr;
+    const float  * a_scale = nullptr;
+    if (rk_int_act(ctx, src1, RK_ACT_INT4, M, Mp, K, had, group, &qA, &a_scale) < 0) return -1;
     if (group > 0) {
         // group-wise: per-(row,group) scales, fp32-accumulating matmul applies them.
-        float * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp * nG);
-        for (int64_t i = (int64_t)M * nG; i < (int64_t)Mp * nG; i++) a_scale[i] = 1.0f;
-        if (rocket_quant_int4_grouped(src1->data, GGML_TYPE_F32, qA, M, K, group, had, a_scale,
-                                      ctx->scratch_rot) < 0) return -1;
         float * Cf = rk_scratch(ctx->scratch_Cf, (size_t)Mp * N);
         int rc = rocket_matmul_int4_groupwise(ctx->int4_fd, Mp, K, N, qA, qB,
                                               a_scale, b_scale, Cf, group);
@@ -3443,12 +3500,6 @@ static int ggml_backend_rocket_mul_mat_int4(
         memcpy((float *)dst->data, Cf, (size_t)M * N * sizeof(float));  // first M rows
         return 0;
     }
-
-    float * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp);
-    for (int64_t i = M; i < Mp; i++) a_scale[i] = 1.0f;
-    if (had) { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-               if (rocket_quant_act_int4_had((const float *)src1->data, qA, M, K, a_scale, tmp) < 0) return -1; }
-    else     { rocket_quant_act_int4((const float *)src1->data, qA, M, K, a_scale); }
 
     int32_t * C32 = rk_scratch(ctx->scratch_C32, (size_t)Mp * N);
     // kt_cap=480: [-7,7] int4 -> |K-tile partial| <= 49*480 < 32767, so the int16
@@ -3789,16 +3840,12 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
         }
     }
 
-    // ---- activations: per call, group-wise int4 [Mp,K], rotated when hadamard, out of
-    // reused context scratch. a_scale is [Mp*nG]; the matmul applies a_scale*b_scale per
-    // group in fp32. The quantizer writes rows 0..M-1, so the pad rows' codes (0) and
-    // scales (1) are re-established explicitly rather than inherited from the last call.
-    int8_t * qA      = rk_scratch(ctx->scratch_qA, (size_t)Mp * K);
-    float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp * nG);
-    if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
-    for (int64_t i = (int64_t)M * nG; i < (int64_t)Mp * nG; i++) a_scale[i] = 1.0f;
-    if (rocket_quant_int4_grouped(src1->data, GGML_TYPE_F32, qA, M, K, group, had, a_scale,
-                                  ctx->scratch_rot) < 0) return -1;
+    // ---- activations: group-wise int4 [Mp,K], rotated when hadamard, converted per call or
+    // served from this graph_compute call's memo (rk_int_act). a_scale is [Mp*nG]; the matmul
+    // applies a_scale*b_scale per group in fp32. The pad rows' codes are 0 and scales 1.
+    const int8_t * qA      = nullptr;
+    const float  * a_scale = nullptr;
+    if (rk_int_act(ctx, src1, RK_ACT_INT4, M, Mp, K, had, group, &qA, &a_scale) < 0) return -1;
 
     // At an aligned M the library's row-major fp32 [Mp,N] output has dst's shape, so it is
     // written into dst directly; a padded M goes through scratch and copies its first M rows.
@@ -7436,7 +7483,7 @@ static enum ggml_status ggml_backend_rocket_graph_compute_impl(ggml_backend_t ba
     if (rocket_diag_serialize()) diag_lk.lock();
     const int  n    = cgraph->n_nodes;
     const bool fuse = rocket_fuse_on();
-    ctx->graph_epoch++;   // retires the previous call's activation memo (rk_int8_act)
+    ctx->graph_epoch++;   // retires the previous call's activation memo (rk_int_act, rk76_act)
 
     // ROCKET_DEBUG_GRAPH=1: one line per graph_compute call (per scheduler split)
     // listing its MUL_MATs + src1 -- to see whether Q/K/V (or other projections)
