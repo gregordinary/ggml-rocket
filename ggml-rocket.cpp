@@ -1450,7 +1450,10 @@ static int rocket_fadump_open_dir(const char * dir) {
 }
 // ROCKET_FA_DUMP_OP: the offloaded-op index to dump, or -1.
 static long rocket_fadump_op(void) {
-    static const long v = [] { const char * e = getenv("ROCKET_FA_DUMP_OP"); return e ? atol(e) : -1L; }();
+    static const long v = [] {
+        const char * e = getenv("ROCKET_FA_DUMP_OP");
+        return (e && *e) ? atol(e) : -1L;         // an empty value is unset, not op 0
+    }();
     return v;
 }
 static void rocket_facheck_add(const void * data, size_t nbytes, int n_tokens, int n_head, int n_kv) {
@@ -3091,13 +3094,26 @@ static int rk76_calrows(void) {
     return v;
 }
 
+// Opened the way the FA dump's files are (rocket_fadump_write), because the documented launch
+// is sudo -E: a new file only, never through a symlink, readable by its owner. A path that
+// exists is refused, so a rerun needs a fresh name. Every forward flushes what it wrote, and
+// the stream stays open for the life of the process.
+static FILE * rk76_calmap_open(const char * p) {
+    const int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE * h = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!h) {
+        GGML_LOG_WARN("rocket: cannot create ROCKET_RK3576_CALMAP=%s (%s) -- no calibration "
+                      "map is written\n", p, strerror(errno));
+        if (fd >= 0) close(fd);
+        return NULL;
+    }
+    fprintf(h, "key,chunk,fwd,M,Kc,N,n,abound,est1,est2,sat,rmsA,rmsB\n");
+    return h;
+}
 static FILE * rk76_calmap_file(void) {
     static FILE * const f = [] () -> FILE * {
         const char * p = getenv("ROCKET_RK3576_CALMAP");
-        if (!p || !*p) return NULL;
-        FILE * h = fopen(p, "w");
-        if (h) fprintf(h, "key,chunk,fwd,M,Kc,N,n,abound,est1,est2,sat,rmsA,rmsB\n");
-        return h;
+        return (p && *p) ? rk76_calmap_open(p) : NULL;
     }();
     return f;
 }
@@ -4617,51 +4633,61 @@ static bool rocket_prepack_madvise_on(void) {
     static const int v = rocket_knob_int("ROCKET_PREPACK_MADVISE", 0);
     return v > 0;
 }
-// True if `addr` lies in a FILE-BACKED mapping (a real backing file with a non-zero
-// inode in /proc/self/maps), as opposed to anonymous memory. MADV_DONTNEED on a
-// file-backed clean page drops it harmlessly (a later read re-faults from the file);
-// on an ANONYMOUS page (e.g. a --no-mmap model copied into a malloc'd buffer) it
-// zero-fills on next touch -> silent weight corruption. Conservative: any parse
-// failure or "addr not found" returns false (skip the madvise).
-static bool rocket_addr_is_file_backed(const void * addr) {
-    const uintptr_t a = (uintptr_t)addr;
+// True if every byte of [beg, end) lies in READ-ONLY FILE-BACKED mappings (a real backing file
+// with a non-zero inode in /proc/self/maps), as opposed to anonymous memory. MADV_DONTNEED on a
+// file-backed clean page drops it harmlessly (a later read re-faults from the file). Two kinds
+// of page it must never reach:
+//   - an ANONYMOUS page (e.g. a --no-mmap model copied into a malloc'd buffer) zero-fills on
+//     next touch -> silent weight corruption;
+//   - a WRITABLE private file page may hold a copy-on-write modification, which is discarded
+//     and reverts to the file's contents.
+// The whole range is checked, because a range can start in the GGUF's mapping and end past it.
+// It may cross from one such mapping to the next (an mprotect or madvise splits a mapping in
+// two), but not a gap. Conservative: any parse failure returns false (skip the madvise).
+static bool rocket_range_is_ro_file_backed(uintptr_t beg, uintptr_t end) {
+    if (end <= beg) return false;
     FILE * f = fopen("/proc/self/maps", "r");
     if (!f) return false;
     char line[512];
-    bool file_backed = false;
-    while (fgets(line, sizeof(line), f)) {
-        uintptr_t lo = 0, hi = 0; unsigned long inode = 0;
-        // format: lo-hi perms offset dev:dev inode  pathname
-        if (sscanf(line, "%lx-%lx %*s %*s %*s %lu", &lo, &hi, &inode) == 3
-            && a >= lo && a < hi) {
-            file_backed = (inode != 0);   // anonymous mappings report inode 0
-            break;
-        }
+    uintptr_t cur = beg;                          // everything below cur is covered
+    bool at_line_start = true;                    // a path longer than line[] spans two reads
+    while (cur < end && fgets(line, sizeof(line), f)) {
+        const bool first = at_line_start;
+        at_line_start = strchr(line, '\n') != NULL;
+        if (!first) continue;
+        unsigned long lo = 0, hi = 0, inode = 0;
+        char perms[5] = { 0 };
+        // format: lo-hi perms offset dev:dev inode  pathname, ascending and disjoint
+        if (sscanf(line, "%lx-%lx %4s %*s %*s %lu", &lo, &hi, perms, &inode) != 4) break;
+        if (hi <= cur) continue;
+        if (lo > cur) break;                      // a gap: part of the range is not mapped
+        if (inode == 0 || perms[1] == 'w') break; // anonymous mappings report inode 0
+        cur = hi;
     }
     fclose(f);
-    return file_backed;
+    return cur >= end;
 }
 
 // Drop only whole pages fully inside [ptr, ptr+len) -- round the start UP and the end
 // DOWN to page boundaries -- so a page shared with an adjacent tensor is never
 // discarded. Returns the bytes actually dropped (0 on a sub-page weight or failure).
-// Refuses to discard a non-file-backed (anonymous) mapping: under --no-mmap the model
+// Refuses to discard anything but read-only file-backed pages: under --no-mmap the model
 // is copied into anonymous RAM, where MADV_DONTNEED would zero-fill the weights.
 static size_t rocket_madvise_dontneed(const void * ptr, size_t len) {
-    if (!rocket_addr_is_file_backed(ptr)) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true)) {
-            GGML_LOG_WARN("%s: ROCKET_PREPACK_MADVISE is set but the weight source is not "
-                          "file-backed (e.g. --no-mmap) -- skipping reclaim; dropping these "
-                          "anonymous pages would zero-fill the weights.\n", __func__);
-        }
-        return 0;
-    }
     const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     const uintptr_t a   = (uintptr_t)ptr;
     const uintptr_t beg = (a + pg - 1) & ~(uintptr_t)(pg - 1);   // first full page
     const uintptr_t end = (a + len)    & ~(uintptr_t)(pg - 1);   // last full-page bound
     if (end <= beg) return 0;
+    if (!rocket_range_is_ro_file_backed(beg, end)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN("%s: ROCKET_PREPACK_MADVISE is set but the weight source is not a "
+                          "read-only file mapping (e.g. --no-mmap) -- skipping reclaim; dropping "
+                          "anonymous pages would zero-fill the weights.\n", __func__);
+        }
+        return 0;
+    }
     if (madvise((void *)beg, (size_t)(end - beg), MADV_DONTNEED) != 0) return 0;
     return (size_t)(end - beg);
 }
@@ -6117,11 +6143,15 @@ static int ggml_backend_rocket_flash_attn(ggml_backend_rocket_context * ctx, ggm
                 ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "k", Kd, nk);
                 ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "v", Vd, nv);
                 ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "m", Md, nm);
-                ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "o", Od, no);
+                // The range fallback writes dst itself and never fills Od, whose bytes are an
+                // earlier op's; there is no fp16 output tile to dump for such an op.
+                if (!dst_written) ok += rocket_fadump_write(dfd, dir, g_facheck.calls, "o", Od, no);
                 close(dfd);
                 GGML_LOG_INFO("ROCKET FA dump: op %ld n_tokens=%d n_head=%d n_kv=%d n_kv_heads=%d "
-                              "dk=%d dv=%d: %d of 5 tiles written to %s\n", g_facheck.calls,
-                              n_tokens, n_head, n_kv, n_kv_heads, head_dim, dv, ok, dir);
+                              "dk=%d dv=%d: %d of 5 tiles written to %s%s\n", g_facheck.calls,
+                              n_tokens, n_head, n_kv, n_kv_heads, head_dim, dv, ok, dir,
+                              dst_written ? " (no output tile: the op ran on the full-precision "
+                                            "host reference)" : "");
             }
         }
         rocket_facheck_add(dst->data, ggml_nbytes(dst), n_tokens, n_head, n_kv);
@@ -7772,26 +7802,31 @@ static const char * ggml_backend_rocket_device_get_name(ggml_backend_dev_t dev) 
 }
 // The part is DETECTED, not compiled in -- rocket_hw_current() is what the matmul dispatch
 // branches on -- so this is where llama.cpp's device list learns which SoC it is actually
-// running on. Formatted once into a static: the return type is a borrowed pointer with no
-// lifetime, and the profile does not change under a running process.
+// running on. Formatted once, in a static's initializer so that two threads asking first get
+// one finished string: the return type is a borrowed pointer with no lifetime, and the profile
+// does not change under a running process.
 static const char * ggml_backend_rocket_device_get_description(ggml_backend_dev_t dev) {
     (void)dev;
-    static char desc[96];   // headroom: the driver name is a build-time string
-    if (!desc[0]) {
-        const struct rocket_hw_profile * hw = rocket_hw_current();
-        char part[16] = "Rockchip";
-        if (hw && hw->name) {   // the profile spells it "rk3588"; the device list wants "RK3588"
-            size_t i = 0;
-            for (; i + 1 < sizeof(part) && hw->name[i]; i++) part[i] = (char)toupper((unsigned char)hw->name[i]);
-            part[i] = '\0';
+    struct desc_text {
+        char s[96];   // headroom: the driver name is a build-time string
+        desc_text() {
+            const struct rocket_hw_profile * hw = rocket_hw_current();
+            char part[16] = "Rockchip";
+            if (hw && hw->name) {   // the profile spells it "rk3588"; the device list wants "RK3588"
+                size_t i = 0;
+                for (; i + 1 < sizeof(part) && hw->name[i]; i++)
+                    part[i] = (char)toupper((unsigned char)hw->name[i]);
+                part[i] = '\0';
+            }
+            // Name the driver this build actually reaches, not a literal: the same source
+            // runs over mainline `rocket` and over the vendor `rknpu` BSP driver through an
+            // external submit provider, and a device listing that names the wrong one is
+            // worst on the BSP boards, where which kernel path is live is the whole question.
+            snprintf(s, sizeof(s), "%s NPU (%s)", part, rocket_driver_name());
         }
-        // Name the driver this build actually reaches, not a literal: the same source
-        // runs over mainline `rocket` and over the vendor `rknpu` BSP driver through an
-        // external submit provider, and a device listing that names the wrong one is
-        // worst on the BSP boards, where which kernel path is live is the whole question.
-        snprintf(desc, sizeof(desc), "%s NPU (%s)", part, rocket_driver_name());
-    }
-    return desc;
+    };
+    static const desc_text desc;
+    return desc.s;
 }
 // The NPU has no private memory -- it computes out of system DRAM through mapped BOs.
 // Reporting 0/0 is not the neutral answer it looks like: llama.cpp's device auto-fit reads
@@ -8507,13 +8542,14 @@ ggml_backend_reg_t ggml_backend_rocket_reg(void) {
 
 // Parse an MB-budget env knob into bytes, the one parser every MB knob goes through. The
 // value must be a whole non-negative decimal number and nothing else (surrounding whitespace
-// is allowed): "128junk", "-1", "" and a number past strtoll's range are refused with a
-// warning naming the knob, and the caller keeps its default. "auto" is refused SILENTLY,
-// because the knobs that accept it resolve it themselves on a false return. The value is
-// capped (far past any real RAM) so the MB->bytes multiplication cannot overflow size_t.
-// 0 stays the documented "unlimited".
+// is allowed): "128junk", "-1", "   " and a number past strtoll's range are refused with a
+// warning naming the knob, and the caller keeps its default. Two values are refused SILENTLY:
+// an unset or empty one, which is the set-but-empty rule above applied once for every MB
+// knob, and "auto", because the knobs that accept it resolve it themselves on a false return.
+// The value is capped (far past any real RAM) so the MB->bytes multiplication cannot overflow
+// size_t. 0 stays the documented "unlimited".
 static bool rocket_parse_mb_budget(const char * name, const char * e, size_t * out_bytes) {
-    if (!e) return false;
+    if (!e || !*e) return false;
     const char * p = e;
     while (isspace((unsigned char)*p)) p++;
     if (strncmp(p, "auto", 4) == 0) {

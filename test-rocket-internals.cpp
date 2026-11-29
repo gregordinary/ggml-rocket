@@ -7,8 +7,10 @@
  * each residency variable sets at init, the H60 table's one-time
  * build under concurrent first use, the device-route circuit breaker, the registered
  * sources of weights ggml-cpu repacked, the MUL_MAT_ID bucketing of skipped and duplicate
- * expert ids, and an NVFP4 weight under a BF16 accumulator declaration (the precision rule,
- * the power-of-two pre-scale of the fp16 routes, and the native MoE route's int8 ingest).
+ * expert ids and its host scratch, the weight and activation converters against serial loops
+ * (the RK3576 route's included), the FA handler's row converters, the mappings the weight
+ * reclaim may drop, and an NVFP4 weight under a BF16 accumulator declaration (the precision
+ * rule, the power-of-two pre-scale of the fp16 routes, and the native MoE route's int8 ingest).
  *
  * It includes ggml-rocket.cpp directly, so every `static` helper is in reach without a test
  * seam in the shipped backend, and links ggml, ggml-cpu and rocketnpu in place of the
@@ -817,6 +819,78 @@ static void test_fa_rows(void) {
     CHECK(split, "a walk split into any chunk count up to the pool's width covers every row, identically");
 }
 
+// The reclaim's mapping check: every page read-only and file-backed, or nothing is dropped.
+static void test_madvise_range(void) {
+    printf("-- ROCKET_PREPACK_MADVISE: which mappings may be dropped\n");
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    char path[] = "/tmp/rk_madv_XXXXXX";
+    const int fd = mkstemp(path);
+    std::vector<char> fill(8 * pg, 'x');
+    const bool wrote = fd >= 0 && write(fd, fill.data(), fill.size()) == (ssize_t)fill.size();
+    CHECK(wrote, "a scratch file to map");
+    if (!wrote) { if (fd >= 0) { close(fd); unlink(path); } return; }
+    auto beg = [](void * p) { return (uintptr_t)p; };
+    char * ro = (char *)mmap(nullptr, 8 * pg, PROT_READ, MAP_SHARED, fd, 0);
+    char * rw = (char *)mmap(nullptr, 8 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    char * an = (char *)mmap(nullptr, 8 * pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(rocket_range_is_ro_file_backed(beg(ro), beg(ro) + 8 * pg), "a read-only file mapping is accepted");
+    CHECK(!rocket_range_is_ro_file_backed(beg(an), beg(an) + pg), "an anonymous mapping is refused");
+    CHECK(!rocket_range_is_ro_file_backed(beg(rw), beg(rw) + pg), "a writable private file mapping is refused");
+    rw[0] = 'm';
+    CHECK(rocket_madvise_dontneed(rw, 8 * pg) == 0 && rw[0] == 'm', "its copy-on-write bytes survive the reclaim");
+    CHECK(!rocket_range_is_ro_file_backed(0x10, 0x10 + pg), "an unmapped range is refused");
+    // A file mapping whose tail is replaced by an anonymous one: the start alone looks fine.
+    char * mix = (char *)mmap(nullptr, 8 * pg, PROT_READ, MAP_SHARED, fd, 0);
+    void * tail = mmap(mix + 4 * pg, 4 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    CHECK(tail == mix + 4 * pg, "a mapping with an anonymous tail");
+    mix[5 * pg] = 'w';
+    CHECK(rocket_range_is_ro_file_backed(beg(mix), beg(mix) + 4 * pg), "its file half alone is accepted");
+    CHECK(!rocket_range_is_ro_file_backed(beg(mix), beg(mix) + 6 * pg), "a range ending past the file half is refused");
+    CHECK(rocket_madvise_dontneed(mix, 8 * pg) == 0 && mix[5 * pg] == 'w', "the anonymous bytes survive the reclaim");
+    // A mapping the kernel keeps as two, split by a protection change.
+    char * two = (char *)mmap(nullptr, 8 * pg, PROT_READ, MAP_SHARED, fd, 0);
+    const bool split = mprotect(two + 4 * pg, 4 * pg, PROT_READ | PROT_EXEC) == 0;
+    CHECK(!split || rocket_range_is_ro_file_backed(beg(two), beg(two) + 8 * pg), "two adjacent read-only file mappings are accepted");
+    CHECK(rocket_madvise_dontneed(ro + 1, 4 * pg) == 3 * pg, "whole pages only: 4 pages at an odd start drop 3");
+    munmap(ro, 8 * pg); munmap(rw, 8 * pg); munmap(an, 8 * pg); munmap(mix, 8 * pg); munmap(two, 8 * pg);
+    close(fd); unlink(path);
+}
+
+// The RK3576 calibration map's file: new, private, never through a symlink.
+static void test_calmap_open(void) {
+    printf("-- ROCKET_RK3576_CALMAP: how the file is opened\n");
+    char dir[] = "/tmp/rk_calmap_XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false, "a scratch directory"); return; }
+    const std::string victim = std::string(dir) + "/victim", link = std::string(dir) + "/link", fresh = std::string(dir) + "/map.csv";
+    { FILE * v = fopen(victim.c_str(), "w"); if (v) { fputs("keep", v); fclose(v); } }
+    if (symlink(victim.c_str(), link.c_str()) != 0) { CHECK(false, "a planted symlink"); return; }
+    CHECK(rk76_calmap_open(link.c_str()) == NULL, "a planted symlink is refused");
+    CHECK(rk76_calmap_open(victim.c_str()) == NULL, "an existing file is refused, not truncated");
+    struct stat st;
+    CHECK(stat(victim.c_str(), &st) == 0 && st.st_size == 4, "its contents are untouched");
+    const mode_t um = umask(0);
+    FILE * h = rk76_calmap_open(fresh.c_str());
+    umask(um);
+    CHECK(h && stat(fresh.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "a new file is created mode 0600");
+    if (h) fclose(h);
+    unlink(fresh.c_str()); unlink(link.c_str()); unlink(victim.c_str()); rmdir(dir);
+}
+
+// The device description: one finished string, whichever thread asks first.
+static void test_description(void) {
+    printf("-- device description under concurrent first use\n");
+    std::vector<std::thread> th;
+    std::vector<std::string> got(16);
+    std::atomic<bool> go(false);
+    for (size_t i = 0; i < got.size(); i++)
+        th.emplace_back([&, i] { while (!go.load()) {} got[i] = ggml_backend_rocket_device_get_description(nullptr); });
+    go = true;
+    for (auto & t : th) t.join();
+    bool same = !got[0].empty() && got[0].find("NPU") != std::string::npos;
+    for (auto & s : got) same &= s == got[0];
+    CHECK(same, "every thread reads the same complete string");
+}
+
 // The MoE handler off-device: every expert falls back, and a ragged row count neither shrinks
 // nor re-zeroes the scratch. The fp16 route's row count climbs the native route's ladder.
 static void test_moe_scratch(void) {
@@ -1448,6 +1522,9 @@ int main(void) {
     test_quant_weights();
     test_rk76_host();
     test_fa_rows();
+    test_madvise_range();
+    test_calmap_open();
+    test_description();
     test_moe_scratch();
     test_act_memo();
     test_breaker();

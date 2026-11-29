@@ -50,7 +50,7 @@ Two groups read an empty value differently:
 | `ROCKET_DEQUANT_CACHE_MB` | off | A host cache, in MB, of each quantized weight's fp16 form on the streamed route, `0` for unlimited, so a weight is dequantized once. It is a diagnostic that isolates the dequantization cost, and the teardown `[dq-cache]` line reports the weights held, skipped and still streamed |
 | `ROCKET_FORCE_PREPACK` | off | `1` makes every F16 weight resident at any `K`, each on its own, within a 2 GB budget unless `ROCKET_CACHE_MB` sets one. It is the diagnostic form and turns fusion off. `ROCKET_F16_RESIDENT` is the setting for a production run |
 | `ROCKET_NO_PREPACK` | off | `1` turns off resident F16 weights on the single-matmul route, the `K` <= 2048 default included, so those weights are streamed |
-| `ROCKET_PREPACK_MADVISE` | off | `1` releases each F16 weight's GGUF pages with `madvise` once the weight is resident, which frees RAM. It breaks CPU decode, so set it only for a prefill-only run |
+| `ROCKET_PREPACK_MADVISE` | off | `1` releases each F16 weight's GGUF pages with `madvise` once the weight is resident, which frees RAM. Only a weight that lies wholly in read-only file mappings is released. It breaks CPU decode, so set it only for a prefill-only run |
 
 ### Precision
 
@@ -123,7 +123,7 @@ The other eight compare configurations or measure cost:
 | `ROCKET_RK3576_WDEV` | on | Packs each converged weight into a device buffer and frees the host `qB`, removing the per-call cube memset, copy and weight-buffer allocation. `=0` restores them. One failed buffer creation turns it off for the whole context |
 | `ROCKET_RK3576_CALSCAN` | 2 | The form of the calibration column scan: `0` column-outer, `1` row-major with an `int` accumulator, `2` row-major with a byte one, ~3.5x as fast as `0`. A value outside 0-2 is replaced by the default |
 | `ROCKET_RK3576_CALROWS` | 0 | Caps the row count of calibration pass one, and `0` uses every row. Fewer rows underestimate the column maximum. Pass two always runs at full `M` |
-| `ROCKET_RK3576_CALMAP` | unset | Names a file to which the backend writes a per-column CSV of what the calibration passes learn (`key,chunk,fwd,M,Kc,N,n,abound,est1,est2,sat,rmsA,rmsB`). It costs a sweep per forward, so keep it out of a timed run |
+| `ROCKET_RK3576_CALMAP` | unset | Names a file to which the backend writes a per-column CSV of what the calibration passes learn (`key,chunk,fwd,M,Kc,N,n,abound,est1,est2,sat,rmsA,rmsB`). The file must not exist: it is created readable by its owner only, and an existing path is refused with a warning. It costs a sweep per forward, so keep it out of a timed run |
 | `ROCKET_RK3576_PROF_CVT16` | off | With `ROCKET_MM_PROFILE`, also converts each converged call's activation to fp16 and times that pass into the `cvt16` column, the host pass an fp16 route would make. Keep it out of a timed run |
 
 ### Diagnostics
