@@ -8063,6 +8063,15 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
                 && ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op)
                 && a->ne[0] == b->ne[0]           // can_mul_mat (K matches)
                 && a->ne[3] == 1                  // as is 3D (one matrix per expert)
+                && a->ne[2] > 0                   // at least one expert
+                // The extents the handler indexes by, as ggml_mul_mat_id's own asserts state
+                // them: b's slot dim divides the routed slots (it broadcasts; the handler reads
+                // slot % b->ne[1]), and b, ids and dst agree on the tokens and have no batch dim.
+                && id->ne[0] > 0 && b->ne[1] > 0 && id->ne[0] % b->ne[1] == 0
+                && b->ne[2] == n_tokens && b->ne[3] == 1
+                && id->ne[2] == 1 && id->ne[3] == 1
+                && op->ne[0] == N && op->ne[1] == id->ne[0]
+                && op->ne[2] == n_tokens && op->ne[3] == 1
                 && (!a_quant || (K % ggml_blck_size(a->type) == 0))
                 && (K % 32 == 0) && (N % 16 == 0)
                 && K >= 64 && N >= 64
@@ -8167,8 +8176,7 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // floor, at n_tokens 320 (M_e 20, 31.5 MMAC). Inkling-2-Mini (8 of 128, gate_up
             // 2304x2304, down 1152x2304): the row floor, at n_tokens 256 (85 and 42 MMAC).
             const int64_t moe_n_used   = id->ne[0];
-            const int64_t moe_n_expert = a->ne[2];
-            if (moe_n_expert <= 0) return false;
+            const int64_t moe_n_expert = a->ne[2];   // > 0: in `computable`
             const int64_t moe_m_e = n_tokens * moe_n_used / moe_n_expert;
             if (moe_m_e < rocket_moe_m_bucket_env()) return false;
             // M_e <= n_tokens * n_used (a few thousand) and K * N <= ~1e7, so the product is
@@ -8259,6 +8267,11 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // extra term in the denominator) — but do that only if the offload is a WIN on a
             // sink-carrying model, which on gpt-oss it is not.
             if (op->src[4]) return false;
+            // EVERY LATER SOURCE, for the same reason. ggml_flash_attn_ext_rows (ggml 1.0.0) puts
+            // a K/V row selector in src[5]: mask column i then reads row kv_rows[i] of K and V,
+            // which the dense gather below does not, so the mask would be applied to the wrong
+            // rows. A source this handler has never heard of changes what the op computes.
+            for (int s = 5; s < GGML_MAX_SRC; s++) if (op->src[s]) return false;
             // THE ACCUMULATOR DECLARATION (op_params[3]) IS ACCEPTED, AND ITS RANGE IS GUARDED.
             // llama.cpp declares F32 on every FLASH_ATTN_EXT it builds, whatever the model, and
             // every FA measurement here (perplexity equal to the CPU's, the 1.25-1.50x
@@ -8292,17 +8305,22 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
                 && ggml_is_contiguous(op)
                 && q->ne[3] == 1 && k->ne[3] == 1   // no batch dim (LLM prefill)
                 && k->ne[0] == head_dim             // K matches Q on the QK contraction (DK)
-                && op->ne[0] == dv                  // dst head dim is the value dim (DV)
+                // dst is [dv, n_head, n_tokens]: the scatter writes every (head, token) row.
+                && op->ne[0] == dv && op->ne[1] == n_head
+                && op->ne[2] == n_tokens && op->ne[3] == 1
                 // V's KV extents must match K's: the handler reads V as
                 // [n_kv_heads][dv][n_kv] (v->nb[1] over n_kv, v->nb[2] over n_kv_heads).
-                && v->ne[1] == n_kv && v->ne[2] == n_kv_heads
+                && v->ne[1] == n_kv && v->ne[2] == n_kv_heads && v->ne[3] == 1
                 && head_dim % 32 == 0                // QK contraction alignment (DK)
                 && dv % 16 == 0                      // AV output alignment (DV)
                 && n_kv_heads > 0                    // guard the GQA modulo (div-by-zero)
                 && n_head % n_kv_heads == 0          // GQA group divides cleanly
                 // The mask gather reads m[t in 0..n_tokens, j in 0..n_kv]; require it to
-                // span at least that (ggml pads ne[1] up to GGML_KQ_MASK_PAD, so >=).
-                && (!m || (m->ne[0] >= n_kv && m->ne[1] >= n_tokens))
+                // span at least that (ggml pads ne[1] up to GGML_KQ_MASK_PAD, so >=). One mask
+                // serves every head: ggml also admits a per-head mask (m->ne[2] dividing
+                // n_head), whose other slices the gather would never read.
+                && (!m || (m->ne[0] >= n_kv && m->ne[1] >= n_tokens
+                           && m->ne[2] == 1 && m->ne[3] == 1))
                 && n_tokens >= rocket_flash_attn_min_t()    // decode (1 token) stays on CPU
                 && n_kv >= rocket_flash_attn_min_kv();       // short context stays on CPU (parity below ~1K)
         }

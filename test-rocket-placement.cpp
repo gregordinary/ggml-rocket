@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>       // strcmp
+#include <functional>
 #include <unistd.h>      // fork/_exit — one child per cached-getenv MoE mode
 #include <sys/wait.h>
 
@@ -104,11 +105,12 @@ static bool mm_offloaded(ggml_backend_dev_t dev, int K, int N, int M) {
 // the mask is [n_kv, n_tokens_pad] F16. The ggml constructor (ggml_flash_attn_ext)
 // already enforces head_dim / GQA / batch consistency, so this exercises the dtype and
 // size floors our gate adds: n_tokens>=min_t, n_kv>=min_kv, head_dim%32, K/V F16,
-// ALiBi off. (The V/mask-extent guards in supports_op defend against malformed graphs
-// the public constructor can't build, so they aren't reachable from here.)
+// ALiBi off. `edit`, when given, changes the built op before it is asked about: the extents
+// supports_op checks that the constructor does not, and the sources it can attach.
 static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int n_head,
                          int n_kv, int n_kv_heads, ggml_type kv_t, float max_bias,
-                         int32_t acc = 0) {
+                         int32_t acc = 0,
+                         const std::function<void(ggml_context *, ggml_tensor *)> & edit = nullptr) {
     ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_tokens, n_head, 1);
@@ -118,6 +120,7 @@ static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int
     ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tok_pad);
     ggml_tensor * dst = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, max_bias, 0.0f);
     if (acc) ((int32_t *) dst->op_params)[3] = acc;   // the accumulator declaration's slot
+    if (edit) edit(ctx, dst);
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -129,17 +132,19 @@ static bool fa_supported(ggml_backend_dev_t dev, int head_dim, int n_tokens, int
 // identity the resident expert cache could hold it under.
 static bool moe_supported(ggml_backend_dev_t dev, int K, int N, int n_expert, int n_tokens,
                           ggml_type wt, const char * name, int n_used_in = 4,
-                          int32_t src1_prec = 0, int32_t acc_prec = 0) {
+                          int32_t src1_prec = 0, int32_t acc_prec = 0, int b_slots = 1,
+                          const std::function<void(ggml_tensor *)> & edit = nullptr) {
     const int n_used = n_used_in;
     ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * as  = ggml_new_tensor_3d(ctx, wt, K, N, n_expert);
     if (name) ggml_set_name(as, name);
-    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tokens);
+    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, b_slots, n_tokens);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
     ggml_tensor * dst = ggml_mul_mat_id(ctx, as, b, ids);
     if (src1_prec) ((int32_t *) dst->op_params)[3] = src1_prec;   // the activation's slot
     if (acc_prec)  ((int32_t *) dst->op_params)[0] = acc_prec;    // the accumulator's slot
+    if (edit) edit(dst);
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -307,6 +312,34 @@ static int moe_child(const char * moe, const char * budget_mb) {
                 : "MoE: F16 experts, src1 F16 declared -> offload (the fp16 route meets it)" );
     CHECK( !moe_supported(dev, EK, EN, NE, NT, GGML_TYPE_F16, "blk.3.ffn_down_exps.weight", 4, 10),
            "MoE: F16 experts, src1 F32 declared -> CPU" );
+    // The extents the handler indexes by, in the mode with no other gate behind them. b's slot
+    // dim may be anything that divides the routed slots, which is ggml_mul_mat_id's own contract.
+    auto moe_edit = [&](int slots, const std::function<void(ggml_tensor *)> & e) {
+        return moe_supported(dev, EK, EN, NE, NT, GGML_TYPE_F16, "blk.4.ffn_down_exps.weight", 4, 0, 0, slots, e);
+    };
+    for (int slots : { 1, 2, 4 }) {
+        char what[96];
+        snprintf(what, sizeof what, "MoE: b with %d of 4 slots        -> %s", slots, rk76 ? "CPU (rk3576)" : "offload (broadcasts)");
+        CHECK( moe_edit(slots, [](ggml_tensor *) {}) == !rk76, what );
+    }
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[1] = 3; }),
+           "MoE: b's slot dim not dividing the slots -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[1] = 0; }),
+           "MoE: b with no slot             -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[2] = 128; }),
+           "MoE: b with fewer tokens than ids -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[1]->ne[3] = 2; }),
+           "MoE: b with a batch dim         -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[2]->ne[2] = 2; }),
+           "MoE: ids with a batch dim       -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->src[0]->ne[2] = 0; }),
+           "MoE: no experts                 -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->ne[0] = 1440; }),
+           "MoE: dst narrower than N        -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->ne[1] = 2; }),
+           "MoE: dst with fewer slots       -> CPU" );
+    CHECK( !moe_edit(1, [](ggml_tensor * d) { d->ne[2] = 128; }),
+           "MoE: dst with fewer tokens      -> CPU" );
     return fails;
 }
 
@@ -575,6 +608,33 @@ int main() {
             "FA: K/V not F16                           -> CPU" );
     CHECK( !fa_supported(dev, HD, 256, NH, 1024, NKVH, GGML_TYPE_F16, 8.0f),
             "FA: ALiBi (max_bias>0)                    -> CPU" );
+
+    // The extents the handler gathers and scatters by, one wrong at a time. Each is an op the
+    // case above accepts with a single field changed, so nothing else can be what declines it.
+    auto fa_edit = [&](const std::function<void(ggml_context *, ggml_tensor *)> & e) {
+        return fa_supported(dev, HD, 256, NH, 1024, NKVH, GGML_TYPE_F16, 0.0f, 0, e);
+    };
+    CHECK( fa_edit([](ggml_context *, ggml_tensor *) {}) == !rk76, "FA: the unedited op" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->src[2]->ne[3] = 2; }),
+            "FA: V with a batch dim                    -> CPU" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->ne[1] = 4; }),
+            "FA: dst with fewer heads than Q           -> CPU" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->ne[2] = 128; }),
+            "FA: dst with fewer tokens than Q          -> CPU" );
+    CHECK( !fa_edit([](ggml_context *, ggml_tensor * d) { d->ne[3] = 2; }),
+            "FA: dst with a batch dim                  -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[3] = ggml_new_tensor_3d(c, GGML_TYPE_F16, 1024, 256, 8); }),
+            "FA: one mask per head                     -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[3] = ggml_new_tensor_4d(c, GGML_TYPE_F16, 1024, 256, 1, 2); }),
+            "FA: a batched mask                        -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[4] = ggml_new_tensor_1d(c, GGML_TYPE_F32, 8); }),
+            "FA: attention sinks (src[4])              -> CPU" );
+    CHECK( !fa_edit([](ggml_context * c, ggml_tensor * d) {
+                d->src[5] = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1024, 1); }),
+            "FA: a K/V row selector (src[5])           -> CPU" );
 
     // MoE routed-expert placement. Each mode is a forked child (see run_moe_child).
     fails += run_moe_child(moe_auto_child);
