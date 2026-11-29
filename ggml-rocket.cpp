@@ -5456,6 +5456,19 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         }
     }
     if (!w) {
+        // A member already resident inside ANOTHER composite: packing it into this one would
+        // hold it twice, permanently, so the group streams -- the per-node path's rule
+        // (wcache_fused_members), and the ledger already counts that member as placed.
+        for (const std::string & mk : member_keys)
+            if (ctx->wcache_fused_members.count(mk)) return -1;
+        // A member already resident on its OWN, from a split that ran it without its siblings.
+        // Its standalone copy is dropped once the composite holds it (below), so its bytes do
+        // not count against the composite's admission.
+        size_t own_bytes = 0;
+        for (const std::string & mk : member_keys) {
+            auto own = ctx->wcache.find(mk);
+            if (own != ctx->wcache.end()) own_bytes += own->second.bytes;
+        }
         // Small one-shot M streams via the caller's streaming-fused fallback (no wasted
         // resident pack); mirrors the single-weight prepacked path's max_tile pivot.
         // Every decline below leaves the group's members STREAMED (the caller runs them through
@@ -5469,7 +5482,7 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         // Budget / OOM-floor admission -- identical policy to build_resident (single path).
         if (ctx->dev_resident_full) { stream_members(); return -1; }
         const size_t est = (size_t)Ntot * K * sizeof(ggml_fp16_t);
-        if (ctx->cache_budget && ctx->resident_bytes + est > ctx->cache_budget) {
+        if (ctx->cache_budget && ctx->resident_bytes - own_bytes + est > ctx->cache_budget) {
             rk_f16_stop(ctx, "the %zuMB resident-weight budget would not hold the next %zuMB group",
                         ctx->cache_budget >> 20, est >> 20);
             stream_members(); return -1;
@@ -5504,6 +5517,16 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         ctx->wcache[key] = { w, Mp, (int)K, (int)Ntot, est };
         w_guard.dismiss();
         ctx->resident_bytes += est;
+        // Drop the standalone copies the composite replaces. After the pack, not before it: a
+        // pack that fails leaves them serving the per-node path.
+        for (const std::string & mk : member_keys) {
+            auto own = ctx->wcache.find(mk);
+            if (own == ctx->wcache.end()) continue;
+            rocket_ctx * dev = ctx->dev;
+            rk_cache_evict(ctx->wcache, own, ctx->resident_bytes,
+                           [dev](rocket_weight_entry & e) { rocket_weights_free(dev, e.w); });
+            rk_f16_mark_evicted(ctx, 1);
+        }
         // Claim the members: each is now resident inside this composite, so the per-node
         // prepacked path must not pack it a second time under its own name.
         for (const std::string & mk : member_keys) ctx->wcache_fused_members.insert(mk);
