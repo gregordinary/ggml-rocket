@@ -7475,15 +7475,16 @@ static bool rocket_diag_serialize(void) {
 //
 // supports_buft then also accepts CPU_REPACK, supports_op declines any op one of whose
 // sources lives in a non-host buffer with no registered source, and graph_compute
-// points each such source's ->data at the registered bytes for the duration of the
-// split (restored on return), so every read of weight data in this backend -- the
-// fp16/int8/int4/MoE/CPU-fallback paths alike -- sees the original layout. Decode
-// (M < rocket_min_m) is declined by supports_op and stays on the CPU's repacked copy.
+// points each reading node's src at a private copy of that tensor, whose ->data is the
+// registered bytes, for the duration of the split (restored on every way out of it). So every
+// read of weight data in this backend -- the fp16/int8/int4/MoE/CPU-fallback paths alike --
+// sees the original layout. Decode (M < rocket_min_m) is declined by supports_op and stays on
+// the CPU's repacked copy.
 //
-// That swap writes the model's own tensor, which every context on the model shares. A host
-// must not compute another graph that reads the same weights while this split runs: its CPU
-// split would read the original bytes through the repacked kernels. One ggml-backend-sched
-// runs its splits one at a time, so a single context is safe.
+// The model's own tensor is never written. It is shared by every context on the model, so
+// writing its ->data would hand the original bytes to another context's CPU split, which reads
+// them through the repacked kernels, and two rocket backends would restore each other's
+// pointer. A node belongs to one graph, and one graph is computed by one thread at a time.
 //
 // The scheduler reaches a repacked weight's op through its weight branch, which asks
 // supports_buft + supports_op and never op_offload (op_offload is only consulted for a host
@@ -7552,38 +7553,44 @@ static enum ggml_status ggml_backend_rocket_graph_compute(ggml_backend_t backend
     if (g_wsrc_count.load(std::memory_order_acquire) == 0) {
         return ggml_backend_rocket_graph_compute_impl(backend, cgraph);
     }
-    std::vector<std::pair<ggml_tensor *, void *>> swapped;
-    std::unordered_set<const ggml_tensor *> seen;
-    auto restore = [&]() {
-        for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) it->first->data = it->second;
-    };
+    // One copy per distinct source, so two nodes that read one weight still share its pointer.
+    // Heap-held: a node keeps the address while the map grows.
+    std::unordered_map<const ggml_tensor *, std::unique_ptr<ggml_tensor>> copies;
+    struct src_slot { ggml_tensor * node; int j; ggml_tensor * orig; };
+    std::vector<src_slot> swapped;
+    // A guard rather than a call after the compute: a std::bad_alloc from the compute's scratch
+    // growth must not leave a node pointing at a copy that has been freed.
+    rocketraii::scope_guard restore([&] {
+        for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) it->node->src[it->j] = it->orig;
+    });
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        // A no-op node never reads its sources' bytes here, so it is skipped before its
-        // sources are marked seen: a later node that does read one is still checked. A view
-        // of a weight is swapped where it is read, through its own view_src and offset.
+        // A no-op node never reads its sources' bytes here. A view of a weight is replaced
+        // where it is read, through its own view_src and offset.
         if (node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW
             || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
             continue;
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             ggml_tensor * s = node->src[j];
-            if (!s || !rocket_tensor_needs_source(s) || !seen.insert(s).second) continue;
-            const void * p = rocket_tensor_source(s);
-            if (!p) {
-                GGML_LOG_ERROR("[rocket] %s: source %s of %s (%s) lives in a %s buffer with no registered "
-                               "original bytes\n", __func__, s->name, node->name, ggml_op_name(node->op),
-                               ggml_backend_buffer_name(s->view_src ? s->view_src->buffer : s->buffer));
-                restore();
-                return GGML_STATUS_FAILED;
+            if (!s || !rocket_tensor_needs_source(s)) continue;
+            std::unique_ptr<ggml_tensor> & copy = copies[s];
+            if (!copy) {
+                const void * p = rocket_tensor_source(s);
+                if (!p) {
+                    GGML_LOG_ERROR("[rocket] %s: source %s of %s (%s) lives in a %s buffer with no registered "
+                                   "original bytes\n", __func__, s->name, node->name, ggml_op_name(node->op),
+                                   ggml_backend_buffer_name(s->view_src ? s->view_src->buffer : s->buffer));
+                    return GGML_STATUS_FAILED;
+                }
+                copy = std::make_unique<ggml_tensor>(*s);
+                copy->data = const_cast<void *>(p);
             }
-            swapped.emplace_back(s, s->data);
-            s->data = const_cast<void *>(p);
+            swapped.push_back({ node, j, s });      // recorded before the write, so it is undone
+            node->src[j] = copy.get();
         }
     }
-    const enum ggml_status st = ggml_backend_rocket_graph_compute_impl(backend, cgraph);
-    restore();
-    return st;
+    return ggml_backend_rocket_graph_compute_impl(backend, cgraph);
 }
 
 static enum ggml_status ggml_backend_rocket_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {

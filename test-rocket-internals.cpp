@@ -1054,6 +1054,59 @@ static void test_repacked_sources(void) {
           "an unregistered weight behind a view node fails the split");
 
     ggml_backend_rocket_register_weight_source(b, nullptr, 0);
+
+    // A registered split: the model's tensor is never written, the node's src is put back on
+    // every way out, and the routes read the registered bytes. The weight's own data pointer is
+    // sampled by a second thread for the whole of each compute, as another context would read it.
+    ggml_backend_rocket_register_weight_source(w, orig.data(), orig.size());
+    ggml_context * cctx = ggml_init({ (size_t)4 << 20, nullptr, false });
+    ggml_tensor * bb  = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, K, 8);
+    for (int64_t i = 0; i < ggml_nelements(bb); i++) ((float *)bb->data)[i] = rk_test_rand();
+    ggml_tensor * mm3 = ggml_mul_mat(cctx, w, bb);
+    ggml_tensor * mm4 = ggml_mul_mat(cctx, w, bb);
+    ggml_cgraph * gr  = ggml_new_graph(cctx);
+    ggml_build_forward_expand(gr, mm3);
+    ggml_build_forward_expand(gr, mm4);
+    auto * rctx = new ggml_backend_rocket_context;
+    rctx->stream_failed = true;                           // no device: the CPU reference reads src0
+    rctx->brk_mt.skip = 1000000;
+    ggml_backend be = {};
+    be.context = rctx;
+    std::atomic<bool> stop(false), moved(false);
+    std::thread watch([&] { while (!stop.load()) if (w->data != repacked) moved = true; });
+    bool st_ok = true;
+    for (int i = 0; i < 50; i++) st_ok &= ggml_backend_rocket_graph_compute(&be, gr) == GGML_STATUS_SUCCESS;
+    stop = true; watch.join();
+    CHECK(st_ok && !moved.load() && w->data == repacked, "computing a registered split never writes the model's tensor");
+    CHECK(mm3->src[0] == w && mm4->src[0] == w, "the nodes' sources are put back");
+    std::vector<float> want((size_t)N * 8);
+    { std::vector<float> row((size_t)K);
+      for (int n = 0; n < N; n++) {
+          ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float(orig.data() + (size_t)n * ggml_row_size(GGML_TYPE_Q4_0, K), row.data(), K);
+          for (int m = 0; m < 8; m++) {
+              double acc = 0;
+              for (int k = 0; k < K; k++) acc += (double)row[(size_t)k] * (double)((float *)bb->data)[(size_t)m * K + k];
+              want[(size_t)m * N + n] = (float)acc;
+          }
+      } }
+    bool right = true;
+    for (size_t i = 0; i < want.size(); i++)
+        right &= fabsf(((float *)mm3->data)[i] - want[i]) <= 1e-3f && fabsf(((float *)mm4->data)[i] - want[i]) <= 1e-3f;
+    CHECK(right, "both nodes compute from the registered bytes");
+    // An unregistered second weight further down the split: the first node is put back too.
+    ggml_tensor * w2 = ggml_dup_tensor(octx, w);
+    ggml_set_name(w2, "blk.9.ffn_down.weight");
+    w2->buffer = w->buffer; w2->data = w->data;
+    ggml_tensor * mm5 = ggml_mul_mat(cctx, w2, bb);
+    ggml_cgraph * gr2 = ggml_new_graph(cctx);
+    ggml_build_forward_expand(gr2, mm3);
+    ggml_build_forward_expand(gr2, mm5);
+    CHECK(ggml_backend_rocket_graph_compute(&be, gr2) == GGML_STATUS_FAILED
+              && mm3->src[0] == w && mm5->src[0] == w2, "a split that fails half way leaves every node's sources as they were");
+    delete rctx;
+    ggml_free(cctx);
+    ggml_backend_rocket_register_weight_source(w, nullptr, 0);
+
     ggml_backend_buffer_free(wbuf);
     ggml_free(octx);
     ggml_free(wctx);

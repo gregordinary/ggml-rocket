@@ -297,8 +297,10 @@ The registration works as follows:
   and `data == NULL` unregisters `t`.
 - `supports_buft` accepts `CPU_REPACK`. `supports_op` claims an op on a repacked weight only while
   the weight has registered bytes whose size and tensor name match it.
-- `graph_compute` points each such weight's `data` at its registered bytes for the duration of
-  the split, and restores it on return. Every route reads the original layout.
+- For the duration of the split, `graph_compute` gives each node that reads such a weight a
+  private copy of the weight's tensor. The copy's `data` is the registered bytes, so every route
+  reads the original layout. The model's own tensor is never written, and another context on the
+  same model can compute at the same time.
 - An op below the [offload threshold](TUNING.md#offload-threshold), decode included, is declined
   and runs on the CPU's repacked copy.
 - The ggml scheduler places an op on a repacked weight by the weight's buffer, without asking
@@ -312,11 +314,6 @@ host's prefill, decode and memory figures.
 > The host must keep the registered bytes mapped while the tensor lives, and must unregister
 > the tensor before it frees it. The name and size check does not detect the same model
 > reloaded into a reused tensor.
->
-> The host must not compute another graph that reads the same weights while the backend's split
-> runs. The backend points the shared tensor's `data` at the original bytes for that split, so a
-> CPU kernel that reads it meanwhile computes wrong output. One ggml scheduler runs its splits one
-> at a time.
 
 ### ggml version compatibility
 
