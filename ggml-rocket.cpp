@@ -348,7 +348,9 @@ struct ggml_backend_rocket_context {
     rk_breaker brk_mt;        // rocket_matmul_fp16_mt, the per-call fp16 path
     rk_breaker brk_f16res;    // rocket_matmul_fp16_prepacked, single and fused-resident
     rk_breaker brk_i8;        // resident int8: dense W8A8 and the MoE experts
+    rk_breaker brk_i8_once;   // one-shot int8
     rk_breaker brk_i4;        // resident int4
+    rk_breaker brk_i4_once;   // one-shot int4
     rk_breaker brk_rk76;      // the RK3576 W8A8 route
     rk_breaker brk_bf16;      // the bf16 datapath
     rk_breaker brk_fa;        // FLASH_ATTN_EXT on the NPU
@@ -2425,7 +2427,7 @@ static int ggml_backend_rocket_mul_mat_int8(
     const ggml_tensor * src0 = dst->src[0];   // weights -> B[N,K]
     const ggml_tensor * src1 = dst->src[1];   // input   -> A[M,K]
 
-    if (ctx->int8_failed) return -1;
+    if (ctx->int8_failed || !rk_breaker_allow(ctx->brk_i8_once)) return -1;
     if (ctx->int8_fd < 0) {
         ctx->int8_fd = rocket_open();
         if (ctx->int8_fd < 0) { ctx->int8_failed = true; return -1; }
@@ -2491,6 +2493,7 @@ static int ggml_backend_rocket_mul_mat_int8(
 
     int32_t * C32 = rk_scratch(ctx->scratch_C32, (size_t)Mp * N);
     int rc = rocket_matmul_int8(ctx->int8_fd, Mp, K, N, qA, qB, C32);
+    rk_breaker_note(ctx->brk_i8_once, rc, "one-shot int8");
     if (rc != 0) return -1;
 
     rocket_dequant_int8(C32, (float *)dst->data, M, N, a_scale, b_scale);
@@ -2957,7 +2960,8 @@ static void rk76_dequant(const int8_t * src, float * dst, int64_t M, int64_t N,
 }
 
 // One bootstrap pass: run the entry at `scale_n` and read each column's largest |C8| back
-// as an estimate of that column's accumulator magnitude. Returns <0 if the entry refused.
+// as an estimate of that column's accumulator magnitude. Returns the entry's own status, so
+// the caller's breaker can tell a device failure from a decline.
 //
 // This is how a caller gets the frozen colmax WITHOUT a host int32 GEMM. The accumulator
 // never leaves the part, so the estimate comes from the part's own int8 output: pass one
@@ -3019,9 +3023,9 @@ static int rk76_bootstrap_pass(int fd, int M, int K, int N, const int8_t * qA,
     }();
     const int fe_prof = rk76_prof_on();
     double werr = 0.0;
-    if (rocket_matmul_int8_rk3576_perc_sa(fd, M, K, N, qA, qB, NULL, scale_n,
-                                          rk76_wsa() ? sumabs : NULL, C8, &werr) != 0)
-        return -1;
+    const int rc = rocket_matmul_int8_rk3576_perc_sa(fd, M, K, N, qA, qB, NULL, scale_n,
+                                                     rk76_wsa() ? sumabs : NULL, C8, &werr);
+    if (rc != 0) return rc;
     double fet0 = RK76_FE_T0();
     if (form == 2) {
         std::vector<unsigned char> mx((size_t)N, 0);
@@ -3308,16 +3312,21 @@ static int ggml_backend_rocket_mul_mat_rk3576(
             // its surface is what the call returns.
             int M1 = M;
             if (rk76_calrows() > 0 && rk76_calrows() < M) M1 = rk76_calrows();
-            if (rk76_bootstrap_pass(ctx->rk76_fd, M1, q.Kc, N, qA, q.qB.data(),
-                                    q.cbound.data(), q.sumabs.data(),
-                                    C8, est1.data(), NULL) < 0)
-                return -1;
-            for (int n = 0; n < N; n++)
-                sc2[n] = (float)(127.0 / (est1[n] * (double)ctx->rk76_bootmargin));
-            if (rk76_bootstrap_pass(ctx->rk76_fd, M, q.Kc, N, qA, q.qB.data(),
-                                    sc2.data(), q.sumabs.data(),
-                                    C8, est2.data(), sat.data()) < 0)
-                return -1;
+            // Both passes are device calls, so they answer to the route's breaker as the
+            // converged call below does: a board whose NPU fails every job is bypassed during
+            // calibration too, rather than paying a failed attempt per op until it converges.
+            int brc = rk76_bootstrap_pass(ctx->rk76_fd, M1, q.Kc, N, qA, q.qB.data(),
+                                          q.cbound.data(), q.sumabs.data(),
+                                          C8, est1.data(), NULL);
+            if (brc == 0) {
+                for (int n = 0; n < N; n++)
+                    sc2[n] = (float)(127.0 / (est1[n] * (double)ctx->rk76_bootmargin));
+                brc = rk76_bootstrap_pass(ctx->rk76_fd, M, q.Kc, N, qA, q.qB.data(),
+                                          sc2.data(), q.sumabs.data(),
+                                          C8, est2.data(), sat.data());
+            }
+            rk_breaker_note(ctx->brk_rk76, brc, "RK3576 W8A8");
+            if (brc != 0) return -1;
             for (int n = 0; n < N; n++) {
                 const double v = sat[n] ? est1[n] * (double)ctx->rk76_bootmargin : est2[n];
                 if (v > q.colmax[n]) q.colmax[n] = v;
@@ -3450,7 +3459,7 @@ static int ggml_backend_rocket_mul_mat_int4(
     const ggml_tensor * src0 = dst->src[0];   // weights -> B[N,K]
     const ggml_tensor * src1 = dst->src[1];   // input   -> A[M,K]
 
-    if (ctx->int4_failed) return -1;
+    if (ctx->int4_failed || !rk_breaker_allow(ctx->brk_i4_once)) return -1;
     if (ctx->int4_fd < 0) {
         ctx->int4_fd = rocket_open();
         if (ctx->int4_fd < 0) { ctx->int4_failed = true; return -1; }
@@ -3524,6 +3533,7 @@ static int ggml_backend_rocket_mul_mat_int4(
         float * Cf = rk_scratch(ctx->scratch_Cf, (size_t)Mp * N);
         int rc = rocket_matmul_int4_groupwise(ctx->int4_fd, Mp, K, N, qA, qB,
                                               a_scale, b_scale, Cf, group);
+        rk_breaker_note(ctx->brk_i4_once, rc, "one-shot int4");
         if (rc != 0) return -1;
         memcpy((float *)dst->data, Cf, (size_t)M * N * sizeof(float));  // first M rows
         return 0;
@@ -3533,6 +3543,7 @@ static int ggml_backend_rocket_mul_mat_int4(
     // kt_cap=480: [-7,7] int4 -> |K-tile partial| <= 49*480 < 32767, so the int16
     // output cannot saturate regardless of K (safe without ROCKET_MM_KT).
     int rc = rocket_matmul_int4_ex(ctx->int4_fd, Mp, K, N, qA, qB, C32, 480);
+    rk_breaker_note(ctx->brk_i4_once, rc, "one-shot int4");
     if (rc != 0) return -1;
 
     rocket_dequant_int8(C32, (float *)dst->data, M, N, a_scale, b_scale);
