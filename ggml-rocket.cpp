@@ -1542,6 +1542,15 @@ static inline void rk_bf16_to_f16_row(const ggml_bf16_t * s, ggml_fp16_t * d, in
 #endif
     for (; k < n; k++) d[k] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(s[k]));
 }
+// K values of an F32, F16 or BF16 row as f32: the source itself when it already is, else
+// decoded into `tmp`. The three types the integer routes quantize weights from.
+static inline const float * rk_float_row(const void * src, ggml_type t, int64_t off, int64_t K, float * tmp) {
+    switch (t) {
+        case GGML_TYPE_F16:  rk_f16_to_f32_row((const ggml_fp16_t *)src + off, tmp, K);      return tmp;
+        case GGML_TYPE_BF16: ggml_bf16_to_fp32_row((const ggml_bf16_t *)src + off, tmp, K);  return tmp;
+        default:             return (const float *)src + off;
+    }
+}
 
 // One row: returns the row's scale and writes its K fp16 values.
 static inline float rk_pack_act_row(const float * row, ggml_fp16_t * d, int64_t K) {
@@ -1651,7 +1660,8 @@ static void rocket_unpack_output_seg(const ggml_fp16_t * src, int64_t src_stride
 // act_quant SUM the chunks' intervals: core time, equal to the caller's time only when a
 // call runs serially. act_wall is the calling thread's elapsed time over the whole
 // activation convert, which is the part of it on the prefill's critical path. dequant is
-// also the calling thread's elapsed time. act_reused counts the calls served by the
+// also the calling thread's elapsed time. wt_rotate and wt_quant sum their chunks like the
+// activation's pair. act_reused counts the calls served by the
 // activation memo (rk_int8_act), which convert nothing and are not in `act` calls.
 static struct { double act_rot, act_q, act_wall, wt_rot, wt_q, dq;
                 long act_calls, act_reused, wt_calls, dq_calls; } g_i8prof;
@@ -1857,43 +1867,39 @@ static void rk_quant_act(const float * src, int8_t * dst,
     }
 }
 
-// B[N,K] (f16 or f32) -> int [N,K] + per-channel scale b_scale[n] (= amax_row/QMAX).
+// B[N,K] (F32, F16 or BF16) -> int [N,K] + per-channel scale b_scale[n] (= amax_row/QMAX).
+//
+// A weight is quantized once and cached, so this is first-prefill latency: rows fan out over
+// the big-core pool (rk_rows_fanout) like the activation's, each decoded once into its chunk's
+// K floats unless it already is f32. Bit-identical to a serial row loop.
 template <int QMAX>
-static void rk_quant_wt(const void * src, bool f16, int8_t * dst,
+static void rk_quant_wt(const void * src, ggml_type t, int8_t * dst,
                         int64_t N, int64_t K, float * b_scale) {
     const bool prof = rocket_convprof_on();
-    const double t0 = prof ? rocket_now_ms() : 0.0;
-    for (int64_t n = 0; n < N; n++) {
-        if (!f16) {   // f32 source: the lane kernels read it in place
-            b_scale[n] = rk_quant_row<QMAX>((const float *)src + n * K, dst + n * K, K);
-            continue;
-        }
-        // f16 source: every element is decoded, so the lane kernels have nothing to read
-        // and the scalar form stands. (The rotated siblings below decode into scratch
-        // first, which is why they go through the lanes on both source types.)
-        const ggml_fp16_t * brow16 = (const ggml_fp16_t *)src + n * K;
-        float amax = 0.0f;
-        for (int64_t k = 0; k < K; k++) {
-            const float v = fabsf(ggml_fp16_to_fp32(brow16[k]));
-            if (v > amax) amax = v;
-        }
-        const float s   = (amax > 0.0f) ? amax / (float)QMAX : 1.0f;
-        const float inv = 1.0f / s;
-        int8_t * d = dst + n * K;
-        for (int64_t k = 0; k < K; k++)
-            d[k] = rk_q_scalar<QMAX>(ggml_fp16_to_fp32(brow16[k]), inv);
-        b_scale[n] = s;
+    const int nc = rk_rows_chunks(N);
+    std::vector<float>  tmp(t == GGML_TYPE_F32 ? 0 : (size_t)nc * K);
+    std::vector<double> qt(prof ? (size_t)nc : 0, 0.0);
+    rk_rows_fanout(nc, N, [&](int c, int64_t n0, int64_t n1) {
+        const double t0 = prof ? rocket_now_ms() : 0.0;
+        for (int64_t n = n0; n < n1; n++)
+            b_scale[n] = rk_quant_row<QMAX>(
+                rk_float_row(src, t, n * K, K, tmp.data() + (size_t)c * K), dst + n * K, K);
+        if (prof) qt[c] = rocket_now_ms() - t0;
+    });
+    if (prof) {
+        rocket_i8prof_arm();
+        for (double v : qt) g_i8prof.wt_q += v;
+        g_i8prof.wt_calls++;
     }
-    if (prof) { rocket_i8prof_arm(); g_i8prof.wt_q += rocket_now_ms() - t0; g_i8prof.wt_calls++; }
 }
 
 static inline void rocket_quant_act_int8(const float * src, int8_t * dst,
                                          int64_t M, int64_t K, float * a_scale) {
     rk_quant_act<127>(src, dst, M, K, a_scale);
 }
-static inline void rocket_quant_wt_int8(const void * src, bool f16, int8_t * dst,
+static inline void rocket_quant_wt_int8(const void * src, ggml_type t, int8_t * dst,
                                         int64_t N, int64_t K, float * b_scale) {
-    rk_quant_wt<127>(src, f16, dst, N, K, b_scale);
+    rk_quant_wt<127>(src, t, dst, N, K, b_scale);
 }
 
 // int32 C[M,N] -> f32 dst, applying both scales: dst[m,n] = C[m,n]*a_scale[m]*b_scale[n].
@@ -2132,8 +2138,8 @@ static int rk_hadamard_rotate_blocks(float *row, int K) {
     return 0;
 }
 
-// Hadamard variants of the quant kernels: rotate each row into `tmp` (K floats,
-// caller-owned, reused) then quantize. Same per-row / per-channel symmetric quant.
+// Hadamard variants of the quant kernels: rotate each row in a K-float scratch, then
+// quantize. Same per-row / per-channel symmetric quant.
 // Return 0, or <0 if a row's K exceeds the rotation bound (caller -> CPU fallback).
 //
 // The activation form runs on every call, so its rows fan out over the big-core pool
@@ -2181,25 +2187,41 @@ static int rk_quant_act_had(const float * src, int8_t * dst,
 // exactly one caller: the RK3576 K-split, whose chunk c reads columns [K0, K0+Kc) out of a
 // [N][Ktot] weight, so the sub-block is strided rather than contiguous and materializing it
 // would cost a second N*Kc buffer per chunk for nothing.
+// Rows fan out like the unrotated weight quant's.
 template <int QMAX>
-static int rk_quant_wt_had(const void * src, bool f16, int8_t * dst,
-                           int64_t N, int64_t K, float * b_scale, float * tmp,
+static int rk_quant_wt_had(const void * src, ggml_type ty, int8_t * dst,
+                           int64_t N, int64_t K, float * b_scale,
                            bool blocks = false, int64_t src_stride = 0) {
     const bool prof = rocket_convprof_on();
-    double rot = 0, qt = 0, t0 = 0;
     if (src_stride <= 0) src_stride = K;
-    for (int64_t n = 0; n < N; n++) {
-        const ggml_fp16_t * brow16 = (const ggml_fp16_t *)src + n * src_stride;
-        const float       * brow32 = (const float       *)src + n * src_stride;
-        if (prof) t0 = rocket_now_ms();
-        for (int64_t k = 0; k < K; k++) tmp[k] = f16 ? ggml_fp16_to_fp32(brow16[k]) : brow32[k];
-        if ((blocks ? rk_hadamard_rotate_blocks(tmp, (int)K)
-                    : rk_hadamard_rotate(tmp, (int)K)) < 0) return -1;
-        if (prof) { rot += rocket_now_ms() - t0; t0 = rocket_now_ms(); }
-        b_scale[n] = rk_quant_row<QMAX>(tmp, dst + n * K, K);
-        if (prof) qt += rocket_now_ms() - t0;
+    if (!blocks && !rk_ispow2((int)K)) rk_build_H60();
+    const int nc = rk_rows_chunks(N);
+    std::vector<float>  tmp((size_t)nc * K);
+    std::vector<double> rot(prof ? (size_t)nc : 0, 0.0), qt(prof ? (size_t)nc : 0, 0.0);
+    std::atomic<bool> failed(false);
+    rk_rows_fanout(nc, N, [&](int c, int64_t n0, int64_t n1) {
+        float * t = tmp.data() + (size_t)c * K;
+        double t0 = 0;
+        for (int64_t n = n0; n < n1 && !failed.load(std::memory_order_relaxed); n++) {
+            if (prof) t0 = rocket_now_ms();
+            const float * row = rk_float_row(src, ty, n * src_stride, K, t);
+            if (row != t) memcpy(t, row, (size_t)K * sizeof(float));   // rotated in place
+            if ((blocks ? rk_hadamard_rotate_blocks(t, (int)K)
+                        : rk_hadamard_rotate(t, (int)K)) < 0) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (prof) { rot[c] += rocket_now_ms() - t0; t0 = rocket_now_ms(); }
+            b_scale[n] = rk_quant_row<QMAX>(t, dst + n * K, K);
+            if (prof) qt[c] += rocket_now_ms() - t0;
+        }
+    });
+    if (failed.load()) return -1;
+    if (prof) {
+        rocket_i8prof_arm();
+        for (int c = 0; c < nc; c++) { g_i8prof.wt_rot += rot[c]; g_i8prof.wt_q += qt[c]; }
+        g_i8prof.wt_calls++;
     }
-    if (prof) { rocket_i8prof_arm(); g_i8prof.wt_rot += rot; g_i8prof.wt_q += qt; g_i8prof.wt_calls++; }
     return 0;
 }
 
@@ -2207,10 +2229,10 @@ static inline int rocket_quant_act_int8_had(const float * src, int8_t * dst,
                                             int64_t M, int64_t K, float * a_scale, float * tmp) {
     return rk_quant_act_had<127>(src, dst, M, K, a_scale, tmp);
 }
-static inline int rocket_quant_wt_int8_had(const void * src, bool f16, int8_t * dst,
-                                           int64_t N, int64_t K, float * b_scale, float * tmp,
+static inline int rocket_quant_wt_int8_had(const void * src, ggml_type t, int8_t * dst,
+                                           int64_t N, int64_t K, float * b_scale,
                                            bool blocks = false, int64_t src_stride = 0) {
-    return rk_quant_wt_had<127>(src, f16, dst, N, K, b_scale, tmp, blocks, src_stride);
+    return rk_quant_wt_had<127>(src, t, dst, N, K, b_scale, blocks, src_stride);
 }
 
 // ===========================================================================
@@ -2232,37 +2254,34 @@ static inline void rocket_quant_act_int4(const float * src, int8_t * dst,
                                          int64_t M, int64_t K, float * a_scale) {
     rk_quant_act<7>(src, dst, M, K, a_scale);
 }
-static inline void rocket_quant_wt_int4(const void * src, bool f16, int8_t * dst,
+static inline void rocket_quant_wt_int4(const void * src, ggml_type t, int8_t * dst,
                                         int64_t N, int64_t K, float * b_scale) {
-    rk_quant_wt<7>(src, f16, dst, N, K, b_scale);
+    rk_quant_wt<7>(src, t, dst, N, K, b_scale);
 }
 static inline int rocket_quant_act_int4_had(const float * src, int8_t * dst,
                                             int64_t M, int64_t K, float * a_scale, float * tmp) {
     return rk_quant_act_had<7>(src, dst, M, K, a_scale, tmp);
 }
-static inline int rocket_quant_wt_int4_had(const void * src, bool f16, int8_t * dst,
-                                           int64_t N, int64_t K, float * b_scale, float * tmp) {
-    return rk_quant_wt_had<7>(src, f16, dst, N, K, b_scale, tmp);
+static inline int rocket_quant_wt_int4_had(const void * src, ggml_type t, int8_t * dst,
+                                           int64_t N, int64_t K, float * b_scale) {
+    return rk_quant_wt_had<7>(src, t, dst, N, K, b_scale);
 }
 
 // GROUP-WISE int4 quant: rotate the full K row (Hadamard) then quantize each K-group
 // of `group` to int4 with its OWN scale -- the W4 quality lever (a separate dequant
 // scale per K-slice bounds the int4 error, the GPTQ/AWQ regime). dst is [rows*K] int4;
-// scale is [rows*nG] (nG=K/group). tmp is K floats (caller-owned). Hadamard rotates
+// scale is [rows*nG] (nG=K/group). Hadamard rotates
 // the FULL row BEFORE the per-group quant (H is orthogonal, so the rotated per-group
 // scales reconstruct the original dot product exactly via rocket_matmul_int4_groupwise).
 // Returns 0, or <0 if K exceeds the rotation bound (caller -> fp16 fallback).
 // One row of the group-wise int4 quant: load -> (optional) Hadamard-rotate into the
 // caller's per-row scratch `tmp` -> per-group amax/scale -> int4. Rows are independent.
 // Returns 0, or <0 if the rotation rejects K (caller -> fp16 fallback).
-static inline int rk_quant_int4_grouped_row(const float * srcf, const void * srcv, bool from_f32,
-        bool f16, int8_t * dst, int64_t r, int64_t K, int group, int nG, bool had,
+static inline int rk_quant_int4_grouped_row(const void * src, ggml_type ty,
+        int8_t * dst, int64_t r, int64_t K, int group, int nG, bool had,
         float * scale, float * tmp) {
-    if (from_f32) { const float * row = srcf + r * K;
-                    for (int64_t k = 0; k < K; k++) tmp[k] = row[k]; }
-    else { const ggml_fp16_t * b16 = (const ggml_fp16_t *)srcv + r * K;
-           const float * b32 = (const float *)srcv + r * K;
-           for (int64_t k = 0; k < K; k++) tmp[k] = f16 ? ggml_fp16_to_fp32(b16[k]) : b32[k]; }
+    const float * row = rk_float_row(src, ty, r * K, K, tmp);
+    if (row != tmp) memcpy(tmp, row, (size_t)K * sizeof(float));   // rotated in place
     if (had && rk_hadamard_rotate(tmp, (int)K) < 0) return -1;
     // A group is a contiguous run of `group` floats, so it is the same max-abs -> scale ->
     // quantize as a whole row: one lane kernel, per group.
@@ -2275,22 +2294,23 @@ static inline int rk_quant_int4_grouped_row(const float * srcf, const void * src
 // GROUP-WISE int4 quant of `rows` weight/activation rows. The per-row Hadamard rotation
 // + group-quant of a 12B model's weights is the dominant resident-build cost, and the
 // activation form runs on every call; rows are independent, so they fan out over the
-// big-core pool (rk_rows_fanout) like the int8 activation quant. Chunk 0 uses the caller's
-// `tmp`, every other chunk its own K floats. The result is bit-identical to the serial path
+// big-core pool (rk_rows_fanout) like the int8 activation quant, each chunk rotating in its
+// own K floats of `rot_scratch`. The result is bit-identical to the serial path
 // (no cross-row state). rk_hadamard_rotate is thread-safe (in-place on its `row`, local
-// stack buffers, read-only g_H60, built here before the fan-out).
-static int rocket_quant_int4_grouped(const float * srcf, const void * srcv, bool from_f32,
-                                     bool f16, int8_t * dst, int64_t rows, int64_t K,
-                                     int group, bool had, float * scale, float * tmp) {
+// stack buffers, read-only g_H60, built here before the fan-out). `src` is [rows,K] of `ty`:
+// an F32 activation, or an F32 / F16 / BF16 weight.
+static int rocket_quant_int4_grouped(const void * src, ggml_type ty, int8_t * dst,
+                                     int64_t rows, int64_t K, int group, bool had,
+                                     float * scale, std::vector<float> & rot_scratch) {
     const int nG = (int)(K / group);
     if (had && !rk_ispow2((int)K)) rk_build_H60();
+    const int nc = rk_rows_chunks(rows);
+    float * tmp = rk_scratch(rot_scratch, (size_t)nc * K);
     std::atomic<bool> failed(false);
-    rk_rows_fanout(rk_rows_chunks(rows), rows, [&](int c, int64_t r0, int64_t r1) {
-        std::vector<float> own;
-        float * t = tmp;
-        if (c > 0) { own.resize((size_t)K); t = own.data(); }
+    rk_rows_fanout(nc, rows, [&](int c, int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1 && !failed.load(std::memory_order_relaxed); r++)
-            if (rk_quant_int4_grouped_row(srcf, srcv, from_f32, f16, dst, r, K, group, nG, had, scale, t) < 0)
+            if (rk_quant_int4_grouped_row(src, ty, dst, r, K, group, nG, had, scale,
+                                          tmp + (size_t)c * K) < 0)
                 failed.store(true, std::memory_order_relaxed);
     });
     return failed.load() ? -1 : 0;
@@ -2368,7 +2388,6 @@ static int ggml_backend_rocket_mul_mat_int8(
     }
 
     const int Mp = rocket_pad_m(M);   // driver needs M%4; pad rows quantize to 0
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
 
     const bool had = rocket_int8_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
@@ -2402,9 +2421,8 @@ static int ggml_backend_rocket_mul_mat_int8(
 
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N);
-        if (had) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_wt_int8_had(src0->data, b_f16, bq.data(), N, K, bs.data(), tmp.data()) < 0) return -1; }
-        else     { rocket_quant_wt_int8(src0->data, b_f16, bq.data(), N, K, bs.data()); }
+        if (had) { if (rocket_quant_wt_int8_had(src0->data, src0->type, bq.data(), N, K, bs.data()) < 0) return -1; }
+        else     { rocket_quant_wt_int8(src0->data, src0->type, bq.data(), N, K, bs.data()); }
 
         rocket_int8_weight e;
         e.qB = std::move(bq); e.b_scale = std::move(bs);
@@ -3038,7 +3056,6 @@ static int ggml_backend_rocket_mul_mat_rk3576(
     // ---- weights: quantize+rotate ONCE per stable name, and hold the calibration state
     // beside them. Keyed on the weight NAME, as every other cache here is: src0->data is
     // reused by the scheduler across distinct weights.
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
     const std::string key = rocket_weight_key(src0);
     auto it = key.empty() ? ctx->rk76_wcache.end() : ctx->rk76_wcache.find(key);
     if (it != ctx->rk76_wcache.end() && (it->second.N != N || it->second.K != K)) {
@@ -3062,9 +3079,6 @@ static int ggml_backend_rocket_mul_mat_rk3576(
         rocket_rk3576_weight e;
         e.ch.resize(kc.size());
         {
-            int kmax = 0;
-            for (size_t c = 0; c < kc.size(); c++) if (kc[c] > kmax) kmax = kc[c];
-            std::vector<float> tmp((size_t)kmax);
             int k0 = 0;
             for (size_t c = 0; c < kc.size(); c++) {
                 rocket_rk3576_chunk & q = e.ch[c];
@@ -3073,12 +3087,10 @@ static int ggml_backend_rocket_mul_mat_rk3576(
                 q.b_scale.resize((size_t)N);
                 // Chunk c is columns [K0, K0+Kc) of a [N][Ktot] weight, so the source row
                 // pitch is Ktot and the base is offset by K0 ELEMENTS of the source type.
-                const void * base = b_f16
-                    ? (const void *)((const ggml_fp16_t *)src0->data + q.K0)
-                    : (const void *)((const float       *)src0->data + q.K0);
-                if (rocket_quant_wt_int8_had(base, b_f16, q.qB.data(), N, q.Kc,
-                                             q.b_scale.data(), tmp.data(),
-                                             rk76_rot_blocks(q.Kc), K) < 0) return -1;
+                const void * base = (const char *)src0->data
+                                  + (size_t)q.K0 * ggml_type_size(src0->type);
+                if (rocket_quant_wt_int8_had(base, src0->type, q.qB.data(), N, q.Kc,
+                                             q.b_scale.data(), rk76_rot_blocks(q.Kc), K) < 0) return -1;
                 q.cbound.resize((size_t)N);
                 q.sumabs.resize((size_t)N);
                 q.colmax.assign((size_t)N, 0.0);
@@ -3356,7 +3368,6 @@ static int ggml_backend_rocket_mul_mat_int4(
     }
 
     const int Mp = rocket_pad_m(M);   // driver needs M%4; pad rows quantize to 0
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
 
     const bool had = rocket_int4_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
@@ -3399,11 +3410,9 @@ static int ggml_backend_rocket_mul_mat_int4(
 
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N * nG);
-        if (group > 0) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_int4_grouped(nullptr, src0->data, false, b_f16, bq.data(), N, K, group, had, bs.data(), tmp.data()) < 0) return -1; }
-        else if (had) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_wt_int4_had(src0->data, b_f16, bq.data(), N, K, bs.data(), tmp.data()) < 0) return -1; }
-        else     { rocket_quant_wt_int4(src0->data, b_f16, bq.data(), N, K, bs.data()); }
+        if (group > 0) { if (rocket_quant_int4_grouped(src0->data, src0->type, bq.data(), N, K, group, had, bs.data(), ctx->scratch_rot) < 0) return -1; }
+        else if (had)  { if (rocket_quant_wt_int4_had(src0->data, src0->type, bq.data(), N, K, bs.data()) < 0) return -1; }
+        else           { rocket_quant_wt_int4(src0->data, src0->type, bq.data(), N, K, bs.data()); }
 
         rocket_int4_weight e;
         e.qB = std::move(bq); e.b_scale = std::move(bs);
@@ -3425,9 +3434,8 @@ static int ggml_backend_rocket_mul_mat_int4(
         // group-wise: per-(row,group) scales, fp32-accumulating matmul applies them.
         float * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp * nG);
         for (int64_t i = (int64_t)M * nG; i < (int64_t)Mp * nG; i++) a_scale[i] = 1.0f;
-        float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-        if (rocket_quant_int4_grouped((const float *)src1->data, nullptr, true, false,
-                                      qA, M, K, group, had, a_scale, tmp) < 0) return -1;
+        if (rocket_quant_int4_grouped(src1->data, GGML_TYPE_F32, qA, M, K, group, had, a_scale,
+                                      ctx->scratch_rot) < 0) return -1;
         float * Cf = rk_scratch(ctx->scratch_Cf, (size_t)Mp * N);
         int rc = rocket_matmul_int4_groupwise(ctx->int4_fd, Mp, K, N, qA, qB,
                                               a_scale, b_scale, Cf, group);
@@ -3586,8 +3594,7 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         if (!ctx->i8_dev) { ctx->i8_dev_failed = true; return -1; }
     }
 
-    const int  Mp    = rocket_pad_m(M);
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
+    const int  Mp  = rocket_pad_m(M);
     const bool had = rocket_int8_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
 
@@ -3626,9 +3633,8 @@ static int ggml_backend_rocket_mul_mat_int8_resident(
         // scatters it into NPU tiles, after which the host vectors are dropped.
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N);
-        if (had) { std::vector<float> tmp((size_t)K);
-                   if (rocket_quant_wt_int8_had(src0->data, b_f16, bq.data(), N, K, bs.data(), tmp.data()) < 0) return -1; }
-        else     { rocket_quant_wt_int8(src0->data, b_f16, bq.data(), N, K, bs.data()); }
+        if (had) { if (rocket_quant_wt_int8_had(src0->data, src0->type, bq.data(), N, K, bs.data()) < 0) return -1; }
+        else     { rocket_quant_wt_int8(src0->data, src0->type, bq.data(), N, K, bs.data()); }
 
         rocket_i8_weights * rw = rocket_i8_weights_pack(ctx->i8_dev, Mp, K, N, bq.data());
         if (!rw) {                            // IOVA/alloc exhausted: latch + stream the rest
@@ -3703,8 +3709,7 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
         if (!ctx->i4_dev) { ctx->i4_dev_failed = true; return -1; }
     }
 
-    const int  Mp    = rocket_pad_m(M);
-    const bool b_f16 = (src0->type == GGML_TYPE_F16);
+    const int  Mp  = rocket_pad_m(M);
 
     const bool had = rocket_int4_hadamard(ctx) && rk_hadamard_ok(K);
     if (had) rk_build_H60();
@@ -3748,9 +3753,8 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
 
         std::vector<int8_t> bq((size_t)N * K);
         std::vector<float>  bs((size_t)N * nG);
-        { std::vector<float> tmp((size_t)K);
-          if (rocket_quant_int4_grouped(nullptr, src0->data, false, b_f16, bq.data(),
-                                        N, K, group, had, bs.data(), tmp.data()) < 0) return -1; }
+        if (rocket_quant_int4_grouped(src0->data, src0->type, bq.data(), N, K, group, had,
+                                      bs.data(), ctx->scratch_rot) < 0) return -1;
 
         rocket_i4_weights * rw = rocket_i4_weights_pack_gw(ctx->i4_dev, Mp, K, N, bq.data(), group);
         if (!rw) {                            // IOVA/alloc exhausted: latch + one-shot the rest
@@ -3793,9 +3797,8 @@ static int ggml_backend_rocket_mul_mat_int4_resident(
     float  * a_scale = rk_scratch(ctx->scratch_ascale, (size_t)Mp * nG);
     if (Mp > M) memset(qA + (size_t)M * K, 0, (size_t)(Mp - M) * K);
     for (int64_t i = (int64_t)M * nG; i < (int64_t)Mp * nG; i++) a_scale[i] = 1.0f;
-    { float * tmp = rk_scratch(ctx->scratch_rot, (size_t)K);
-      if (rocket_quant_int4_grouped((const float *)src1->data, nullptr, true, false,
-                                    qA, M, K, group, had, a_scale, tmp) < 0) return -1; }
+    if (rocket_quant_int4_grouped(src1->data, GGML_TYPE_F32, qA, M, K, group, had, a_scale,
+                                  ctx->scratch_rot) < 0) return -1;
 
     // At an aligned M the library's row-major fp32 [Mp,N] output has dst's shape, so it is
     // written into dst directly; a padded M goes through scratch and copies its first M rows.

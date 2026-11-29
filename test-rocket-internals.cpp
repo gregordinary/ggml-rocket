@@ -417,12 +417,12 @@ static void test_convert_fanout(void) {
                     const int nG = (int)(K / group);
                     const std::vector<float> a = rk_test_rows(M, K, group);
                     std::vector<int8_t> q0((size_t)(M * K)), q1((size_t)(M * K), 99);
-                    std::vector<float>  s0((size_t)M * nG), s1((size_t)M * nG, -1.0f), t((size_t)K);
+                    std::vector<float>  s0((size_t)M * nG), s1((size_t)M * nG, -1.0f), t((size_t)K), rs;
                     for (int64_t r = 0; r < M; r++)
-                        rk_quant_int4_grouped_row(a.data(), nullptr, true, false, q0.data(), r, K,
+                        rk_quant_int4_grouped_row(a.data(), GGML_TYPE_F32, q0.data(), r, K,
                                                   group, nG, had, s0.data(), t.data());
-                    g4 &= rocket_quant_int4_grouped(a.data(), nullptr, true, false, q1.data(), M, K,
-                                                    group, had, s1.data(), t.data()) == 0
+                    g4 &= rocket_quant_int4_grouped(a.data(), GGML_TYPE_F32, q1.data(), M, K,
+                                                    group, had, s1.data(), rs) == 0
                        && q0 == q1
                        && memcmp(s0.data(), s1.data(), s0.size() * sizeof(float)) == 0;
                 }
@@ -541,6 +541,92 @@ static void test_row_converters(void) {
     bool c = true;
     for (size_t i = 0; i < x.size(); i++) c &= y[i] == ggml_fp32_to_fp16(x[i]);
     CHECK(c, "f32 -> fp16: every fp16 rounding boundary, the range limits, and 2M values");
+}
+
+// The weight quantizers, from each of the three float types a weight can hold, against a serial
+// loop that decodes with ggml's scalar functions. Every source ends at a page that cannot be
+// read, so a decoder that takes a 2-byte element for a 4-byte one stops the test instead of
+// reading the next tensor.
+struct rk_test_guarded {
+    size_t pg = 0, len = 0, span = 0;
+    char * base = nullptr, * p = nullptr;
+    explicit rk_test_guarded(size_t n) : len(n) {
+        pg = (size_t)sysconf(_SC_PAGESIZE);
+        span = (n + pg - 1) / pg * pg;
+        base = (char *)mmap(nullptr, span + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == (char *)MAP_FAILED || mprotect(base + span, pg, PROT_NONE) != 0) abort();
+        p = base + span - n;
+    }
+    ~rk_test_guarded() { munmap(base, span + pg); }
+    rk_test_guarded(const rk_test_guarded &) = delete;
+    rk_test_guarded & operator=(const rk_test_guarded &) = delete;
+};
+template <int QMAX>
+static void rk_test_ref_wt(const float * row, int8_t * dst, int64_t K, float * sc, bool had, bool blocks) {
+    std::vector<float> t(row, row + K);
+    if (had) { if (blocks) rk_hadamard_rotate_blocks(t.data(), (int)K); else rk_hadamard_rotate(t.data(), (int)K); }
+    float amax = 0.0f;
+    for (int64_t k = 0; k < K; k++) { const float v = fabsf(t[(size_t)k]); if (v > amax) amax = v; }
+    const float s = amax > 0.0f ? amax / (float)QMAX : 1.0f, inv = 1.0f / s;
+    for (int64_t k = 0; k < K; k++) dst[k] = rk_q_scalar<QMAX>(t[(size_t)k], inv);
+    *sc = s;
+}
+template <int QMAX>
+static bool rk_test_wt_case(int64_t N, int64_t K, ggml_type ty, bool had, bool blocks) {
+    const std::vector<float> a = rk_test_rows(N, K, 0);
+    const size_t es = ggml_type_size(ty);
+    rk_test_guarded src((size_t)(N * K) * es);
+    std::vector<float> dec((size_t)(N * K));              // what the source's values decode to
+    for (size_t i = 0; i < dec.size(); i++) {
+        if (ty == GGML_TYPE_F16)       { const ggml_fp16_t v = ggml_fp32_to_fp16(a[i]); memcpy(src.p + i * es, &v, es); dec[i] = ggml_fp16_to_fp32(v); }
+        else if (ty == GGML_TYPE_BF16) { const ggml_bf16_t v = ggml_fp32_to_bf16(a[i]); memcpy(src.p + i * es, &v, es); dec[i] = ggml_bf16_to_fp32(v); }
+        else                           { memcpy(src.p + i * es, &a[i], es); dec[i] = a[i]; }
+    }
+    std::vector<int8_t> q0((size_t)(N * K)), q1((size_t)(N * K), 99);
+    std::vector<float>  s0((size_t)N), s1((size_t)N, -1.0f);
+    for (int64_t n = 0; n < N; n++)
+        rk_test_ref_wt<QMAX>(dec.data() + n * K, q0.data() + n * K, K, &s0[(size_t)n], had, blocks);
+    if (had) { if (rk_quant_wt_had<QMAX>(src.p, ty, q1.data(), N, K, s1.data(), blocks) != 0) return false; }
+    else     { rk_quant_wt<QMAX>(src.p, ty, q1.data(), N, K, s1.data()); }
+    return q0 == q1 && memcmp(s0.data(), s1.data(), s0.size() * sizeof(float)) == 0;
+}
+static void test_quant_weights(void) {
+    printf("-- weight quantizers: F32, F16 and BF16 sources against a serial scalar loop\n");
+    rk_build_H60();
+    for (ggml_type ty : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        bool w8 = true, w8h = true, w4 = true, w4h = true, blk = true, g4 = true;
+        for (int64_t N : { (int64_t)1, (int64_t)63, (int64_t)64, (int64_t)130 }) {
+            for (int64_t K : { (int64_t)64, (int64_t)3840, (int64_t)4096 }) {
+                w8  &= rk_test_wt_case<127>(N, K, ty, false, false);
+                w8h &= rk_test_wt_case<127>(N, K, ty, K == 64 || true, false);
+                w4  &= rk_test_wt_case<7>(N, K, ty, false, false);
+                w4h &= rk_test_wt_case<7>(N, K, ty, true, false);
+            }
+            blk &= rk_test_wt_case<127>(N, 1536, ty, true, true);   // the RK3576 block rotation
+            // Group-wise int4 from this type equals group-wise int4 from its decoded values.
+            const int64_t K = 3840; const int group = 128, nG = (int)(K / group);
+            const std::vector<float> a = rk_test_rows(N, K, 0);
+            const size_t es = ggml_type_size(ty);
+            rk_test_guarded src((size_t)(N * K) * es);
+            std::vector<float> dec((size_t)(N * K));
+            for (size_t i = 0; i < dec.size(); i++) {
+                if (ty == GGML_TYPE_F16)       { const ggml_fp16_t v = ggml_fp32_to_fp16(a[i]); memcpy(src.p + i * es, &v, es); dec[i] = ggml_fp16_to_fp32(v); }
+                else if (ty == GGML_TYPE_BF16) { const ggml_bf16_t v = ggml_fp32_to_bf16(a[i]); memcpy(src.p + i * es, &v, es); dec[i] = ggml_bf16_to_fp32(v); }
+                else                           { memcpy(src.p + i * es, &a[i], es); dec[i] = a[i]; }
+            }
+            std::vector<int8_t> q0((size_t)(N * K)), q1((size_t)(N * K), 99);
+            std::vector<float>  s0((size_t)N * nG), s1((size_t)N * nG, -1.0f), t((size_t)K), rs;
+            for (int64_t r = 0; r < N; r++)
+                rk_quant_int4_grouped_row(dec.data(), GGML_TYPE_F32, q0.data(), r, K, group, nG, true, s0.data(), t.data());
+            g4 &= rocket_quant_int4_grouped(src.p, ty, q1.data(), N, K, group, true, s1.data(), rs) == 0
+               && q0 == q1 && memcmp(s0.data(), s1.data(), s0.size() * sizeof(float)) == 0;
+        }
+        char what[128];
+        snprintf(what, sizeof what, "%s: int8 %s%s, int4 %s%s, block-rotated %s, group-wise int4 %s", ggml_type_name(ty),
+                 w8 ? "ok" : "WRONG", w8h ? ", rotated ok" : ", rotated WRONG", w4 ? "ok" : "WRONG",
+                 w4h ? ", rotated ok" : ", rotated WRONG", blk ? "ok" : "WRONG", g4 ? "ok" : "WRONG");
+        CHECK(w8 && w8h && w4 && w4h && blk && g4, what);
+    }
 }
 
 // The int8 route's activation memo (rk_int8_act): a later projection reading the same src1
@@ -1050,6 +1136,7 @@ int main(void) {
     test_rotate_prev();
     test_fwht();
     test_row_converters();
+    test_quant_weights();
     test_act_memo();
     test_breaker();
     test_repacked_sources();

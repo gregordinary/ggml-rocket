@@ -60,12 +60,14 @@ int main() {
 
     // Gemma-4-12B matmul shapes (K=feature in, N=feature out): attn proj, FFN
     // gate/up/down. K%32, N%64 (int4 weight k-group), M%4-padded internally.
-    struct { int K, N, M; const char * name; } shapes[] = {
-        { 3840, 4096, 512, "attn_qkv-ish" },
-        { 4096, 3840, 512, "attn_out-ish" },
-        { 3840,15360, 256, "ffn_gate/up"  },
-        {15360, 3840, 256, "ffn_down"     },
-        { 3840, 4096, 128, "prefill-128"  },
+    // The last is a BF16 weight, which the integer routes quantize as they do F16 and F32.
+    struct { int K, N, M; const char * name; ggml_type wt; } shapes[] = {
+        { 3840, 4096, 512, "attn_qkv-ish", GGML_TYPE_F16  },
+        { 4096, 3840, 512, "attn_out-ish", GGML_TYPE_F16  },
+        { 3840,15360, 256, "ffn_gate/up",  GGML_TYPE_F16  },
+        {15360, 3840, 256, "ffn_down",     GGML_TYPE_F16  },
+        { 3840, 4096, 128, "prefill-128",  GGML_TYPE_F16  },
+        { 4096, 3840, 128, "bf16 weight",  GGML_TYPE_BF16 },
     };
 
     std::mt19937 rng(1234);
@@ -84,9 +86,9 @@ int main() {
         for (int c = 0; c < s.K; c += 512)
             for (int m = 0; m < s.M; m++) Xf[(size_t)m*s.K + c] *= 30.0f;
 
-        if (!rk_run_mul_mat(cpu, GGML_TYPE_F16, s.K, s.N, s.M, 1, Wf, Xf, golden, s.name)) { fprintf(stderr, "cpu run failed\n"); fails++; continue; }
+        if (!rk_run_mul_mat(cpu, s.wt, s.K, s.N, s.M, 1, Wf, Xf, golden, s.name)) { fprintf(stderr, "cpu run failed\n"); fails++; continue; }
         const rk_route_mark mk = rk_route_mark_take(rocket, "int4");
-        if (!rk_run_mul_mat(rocket, GGML_TYPE_F16, s.K, s.N, s.M, 1, Wf, Xf, got, s.name))  { fprintf(stderr, "rocket run failed\n"); fails++; continue; }
+        if (!rk_run_mul_mat(rocket, s.wt, s.K, s.N, s.M, 1, Wf, Xf, got, s.name))  { fprintf(stderr, "rocket run failed\n"); fails++; continue; }
         if (!rk_route_check(rocket, "int4", mk, s.name)) fails++;
 
         double cos = rk_cosine(golden, got);
