@@ -301,6 +301,11 @@ int main() {
 
     for (size_t ci = 0; ci < sizeof(cases)/sizeof(cases[0]); ci++) {
         const moe_case & c = cases[ci];
+        // Before ggml 1.0.0 the CPU backend, which is the reference, indexes an id of -1 unchecked.
+        if (c.skip_dup && atoi(ggml_version()) < 1) {
+            printf("  [SKIP] %s: ggml %s's CPU backend does not skip an id of -1\n", c.name, ggml_version());
+            continue;
+        }
         std::vector<std::vector<float>> Wf(c.n_expert, std::vector<float>((size_t)c.N * c.K));
         for (int e = 0; e < c.n_expert; e++) fill_weights(Wf[e], e, c.K, c.N, c.range);
         std::vector<float>         Xf  = make_input(c);
