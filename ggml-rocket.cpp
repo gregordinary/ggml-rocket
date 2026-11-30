@@ -824,7 +824,9 @@ static inline void rk_f16_mark_evicted(ggml_backend_rocket_context * ctx, long n
 // and a file that no longer fits the cache is read from storage each time: after an `auto` prefill
 // of Gemma-4-12B Q8_0 (a 12 GiB file on a 31 GiB board, 94% of its weights resident) decode pulled
 // 156 MB/s off the NVMe and 24 tokens had not finished in 48 minutes, against 1.76 t/s streamed and
-// 1.68 t/s at this floor [HW sweep 2026-11-30, RK1]. So under ROCKET_QUANT_RESIDENT=auto the floor is
+// 1.68 t/s at this floor. Prefill starves too once the part of the file that still streams no longer
+// fits: Qwen3.6-27B Q4_K_M ran at 0.45x the streamed default on the reserve alone (42% resident) and
+// at 1.07x here (23%) [HW sweep 2026-11-30, RK1]. So under ROCKET_QUANT_RESIDENT=auto the floor is
 // at least the mapped weight buffers seen so far and RK_RESIDENT_SRC_HEADROOM, which covers what the
 // process still allocates after the admission stops (1.3 GB measured). A buffer that is not a
 // mapping is already out of MemAvailable.
@@ -969,7 +971,7 @@ static int rocket_min_m(void) {
 // depends on where the weight lives:
 //
 //   in a host buffer (llama.cpp with its repack off, which the offload needs): the CPU kernel is
-//   the un-repacked one. The offload crosses it at 24-30 rows on every model measured and runs
+//   the un-repacked one. The offload crosses it at 24-28 rows on every model measured and runs
 //   1.42-1.82x it at 48, the default.
 //   in a CPU_REPACK buffer whose original bytes the host registered: the CPU kernel is the
 //   repacked one. The crossover is 45-81 rows, and at 96, the default, the offload runs
@@ -1113,10 +1115,11 @@ static int rocket_moe_m_bucket_env(void) {
 //     128                                          1.55x
 //     192/256      1.42x            3.71x
 //
-// The crossing is between 16 and 25 rows on the three, and 32 is above all of them. With about
-// half the experts resident, streaming the rest over leaving it on the CPU reads, under the default
-// placement, 1.61x at 32 rows and 2.14x at 64 on gpt-oss, 1.13x at 32 and 1.37x at 48 on DeepSeek,
-// and 1.14x at 32 and 1.28x at 128 on Qwen3-30B-A3B, whose 80 of 144 stacks are what the RAM holds.
+// The crossing is between 16 and 24 rows on gpt-oss, between 24 and 32 on DeepSeek and under 32 on
+// Qwen3, where it is not bracketed, so 32 is above all three. With about a third of the experts
+// resident, streaming the rest over leaving it on the CPU reads, under the default placement, 1.62x
+// at 32 rows and 2.13x at 64 on gpt-oss and 1.13x at 32 and 1.37x at 48 on DeepSeek; on
+// Qwen3-30B-A3B, whose 80 of 144 stacks are what the RAM holds, 1.14x at 32 and 1.28x at 128.
 static int rocket_moe_stream_rows(void) {
     static const int v = [] { const int x = rocket_knob_int("ROCKET_MOE_STREAM_ROWS", 32); return x < 0 ? 0 : x; }();
     return v;
@@ -5045,11 +5048,11 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
 
     // One-time hint: quantized weights run the per-microbatch dequant path, so a
     // small micro-batch pays the dequant more often. RESIDENCY LEADS: over nine dense Q4_K_M models
-    // at pp2048, ROCKET_QUANT_RESIDENT=auto at the default -ub reads 1.28-1.44x the streamed default
-    // on seven of 2-12 B, 1.12x on Phi-4-14B, which places part of its weights, and 1.07x on
+    // at pp2048, ROCKET_QUANT_RESIDENT=auto at the default -ub reads 1.27-1.44x the streamed default
+    // on seven of 2-12 B, 1.33x on Phi-4-14B, which places part of its weights, and 1.07x on
     // Qwen3.5-0.8B. -b 2048 -ub 2048 without residency reads 1.08-1.33x on nine models of 2-27 B and
     // 0.93x on the 0.8B, and costs no residency RAM. The two stacked beat auto alone only where part
-    // of the model streams: 1.39x on Gemma-4-12B and 1.33x on Phi-4-14B [HW sweep 2026-11-29, RK1,
+    // of the model streams: 1.47x on Gemma-4-12B and 1.37x on Phi-4-14B [HW sweep 2026-11-29/30, RK1,
     // SPLL programmed, llama.cpp b11539].
     if (ggml_is_quantized(src0->type) && M < 2048) {
         static std::atomic<bool> ub_hinted{false};
@@ -7020,7 +7023,7 @@ static int rocket_moe_bucket_m(ggml_backend_rocket_context * ctx, int M, int K, 
 //
 // Removing 60% of the tax is NOT worth 60% of the win, though. What a streamed expert keeps
 // paying is M-independent, so the remainder's share of the wall grows as the prefill shortens,
-// and under ~25 rows an expert it costs more than the CPU does. That is why the placement
+// and under 16-32 rows an expert it costs more than the CPU does. That is why the placement
 // decision is taken in supports_op, before any of this runs -- see rk_moe_preflight_admit and
 // rocket_moe_stream_rows. Under the default this path is reached with the stack already reserved,
 // or declined and streaming whole; the budget test below is the ROCKET_MOE=1 arm's, and the
