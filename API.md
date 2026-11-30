@@ -223,8 +223,13 @@ every route. In llama.cpp b11242 these declarations reach an offloadable op:
 - A per-weight activation rank, which a GGUF can store in `general.tensor_extra`
 
 llama.cpp builds from 2026-11-21 also declare a BF16 accumulator on every `MUL_MAT` and
-`MUL_MAT_ID` whose weight is NVFP4. The GGUF applies each tensor's global scale after the matmul,
+`MUL_MAT_ID` whose weight is NVFP4. The GGUF keeps each tensor's global scale apart from the weight,
 so the raw product runs past fp16's range.
+
+llama.cpp builds before 2026-11-27 apply that scale in an op after the matmul. From `a3869501` it is
+an operand of the matmul itself (`ggml_mul_mat_ext`, `ggml_mul_mat_id_ext`), and so is an FP8
+weight's. No route here reads the operand, so `supports_op` declines every op that carries one. On
+those builds NVFP4 and FP8 weights run on the CPU.
 
 The Hadamard tag appears around a quantized KV cache (`-ctk` / `-ctv` with a quantized type) and
 in DeepSeek's lightning indexer.

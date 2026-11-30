@@ -92,6 +92,11 @@ holds 32 of its 48 stacks resident, bound by RAM, and ran the other 16 on the CP
 1.50-1.53x the experts-on-CPU baseline at `pp2048` and the default `-ub 512`. The ingest takes
 26.5-27.1 s, which the offload repays after ~540-640 tokens of prefill [host-computed].
 
+On llama.cpp builds from 2026-11-27 (`a3869501`) the NVFP4 stacks stay on the CPU. Those builds
+attach each stack's scale to the matmul as an operand, which no route reads
+([Precision declarations](API.md#precision-declarations)). Only the 8 `Q8_0` stacks offload there
+[HW sweep 2026-11-30].
+
 **Conditions:** `UD-Q4_K_XL`, llama.cpp `56eea9e4` (ggml 1.0.0), `ROCKET_QUANT_RESIDENT=auto`,
 `taskset 0xf0 -t 4`, on the placement of 2026-11-24, which `ROCKET_MOE_STREAM_ROWS=0` selects
 [HW sweep 2026-11-24].
