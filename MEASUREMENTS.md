@@ -26,12 +26,52 @@ Two RK1 boards ran the series. The first runs the 900 MHz request at 927.5 MHz a
 earlier figures. The second runs it at 1028 MHz. Every process of the series completed, and the
 kernel log showed no job timeout or IOMMU warning.
 
+### The series of 2026-11-29 and 2026-11-30
+
+The figures dated 2026-11-29 and 2026-11-30 re-measured the quantized and MoE prefill, the offload
+threshold of a quantized weight and the attention threads. Both RK1 boards ran it, as root, with
+SPLL programmed and the CPU governor at `performance`. The host was llama.cpp b11539 and
+whisper.cpp v1.9.5. Every process followed a `drop_caches` and a `compact_memory`, and the kernel
+log showed no job timeout or IOMMU warning in the whole series.
+
+`llama-bench` ran with `-n 0`, `taskset 0xf0 -t 4` and `--repack 0` on the NPU configurations. The
+CPU baselines of the crossovers ran the CPU backend alone, repacked on 4 pinned and on 8 unpinned
+threads, and un-repacked on 4 pinned. A figure is the mean of a process's repetitions after the
+first, or its one repetition at `-r 1`. Ratios pair two configurations within a pass, and the
+configuration order was rotated or reversed between passes.
+
+| Board | Models |
+|---|---|
+| The RK1 at 1028 MHz | Qwen3.5-0.8B, SmolVLM2-2.2B, Ministral-3-3B, Phi-4-mini, Ministral-3-8B and Phi-4 for the micro-batch and residency figures, the crossover of Phi-4-mini, the attention pairs on Llama-3.2-3B, and gpt-oss-20b and DeepSeek-V2-Lite |
+| The RK1 at 927.5 MHz | Llama-3.2-3B, Qwen3.5-9B, Gemma-4-12B and Qwen3.6-27B for the micro-batch and residency figures, the other six crossovers, the tail lengths, Qwen3-30B-A3B, and the Whisper figures |
+
+Five builds of the backend ran it, in this order:
+
+| Build | What it differs in | What it ran |
+|---|---|---|
+| The backend of 2026-11-24 | The baseline: the scalar dequantization, a 256-row threshold, with the library of its date | The streamed `pp512` baseline of every model in the micro-batch table |
+| The first build | The NEON dequantization and today's library. A 256-row threshold, and declined MoE stacks on the CPU | The crossovers, the micro-batch and residency figures, the attention pairs, the MoE comparison of all-resident, all-streamed and half-budget placements |
+| The second build | The 48 and 96-row thresholds, and declined MoE stacks streaming from 48 rows | The tail lengths, the MoE budgets and stream thresholds, the MoE perplexities |
+| The third build | The current defaults, and `auto` holds the mapped GGUF | DeepSeek-V2-Lite at 344 and 384 tokens, the Whisper figures, the Gemma `Q8_0` decode, the check of the 48-row default |
+| The current backend | A declined weight is not dequantized | The `auto` rows of Phi-4, Gemma-4-12B and Qwen3.6-27B |
+
+Where every weight of a model fits, the first build and the current one place the same weights
+under `auto`, and their streamed rates agree. Those models' rows hold. The partly resident models'
+first `auto` rows were measured on the first build, whose declined weights dequantized twice, and
+the current backend's rows replace them. A second variant of the current build kept the reserve
+alone as its minimum. It gives the reserve-alone column of the decode and prefill table, and the
+combined `auto` with `-b 2048 -ub 2048` rows of Gemma-4-12B and Phi-4.
+
+Qwen3.6-27B's and Gemma-4-12B's `auto` rows on the current backend are one pass of one repetition.
+The other rows of the residency and micro-batch tables are three passes, except Qwen3.6-27B's
+streamed and `-ub 2048` rows, which are two. Repetitions were 1-3 a process.
+
 ## README
 
-The headline table, the interactive turn, and the language-model figures dated 2026-11-01 in
-[MODELS.md](MODELS.md) and [MOE.md](MOE.md) are one measurement series on the RK1. It ran
-llama.cpp b11539 with the backend built from the repository's 2026-10-29 state, the NPU at
-928 MHz, SPLL unprogrammed and the CPU governor at `performance`.
+The F16 and decode tables, the interactive turn, and the language-model figures dated 2026-11-01 in
+[MODELS.md](MODELS.md) are one measurement series on the RK1. It ran llama.cpp b11539 with the
+backend built from the repository's 2026-10-29 state, the NPU at 928 MHz, SPLL unprogrammed and the
+CPU governor at `performance`.
 
 Each configuration of a GGUF ran in its own process from a memory reset. An NPU configuration first
 ran a discarded warm-up process. `llama-bench` ran three repetitions on the NPU and one on the CPU.
@@ -41,13 +81,33 @@ order.
 Each speedup is the mean of the two per-pass ratios. The two ratios of a table entry agree within
 2% on 24 of the 27 entries, and within 5.6% on all of them. Every configuration completed.
 
-On the MoE rows the mean of the three repetitions agrees with the last repetition within 0.3%. The
-one-time expert conversion therefore does not reach the timed repetitions.
-
 The 3-12 B F16 configurations stream their weights. By default the F16 residency admits only a
 weight with `K` <= 2048, and these models have none. SmolVLM2's F16 configuration holds 130 of its 142
 weights resident under the default 2048 MB budget. The quantized Ministral-3-8B configurations
 hold all 235 weights resident, and the Gemma-4-12B ones 298-310 of 325.
+
+The series' quantized and MoE rows were replaced by the figures of 2026-11-29 and 2026-11-30. The
+later backend dequantizes faster and streams the MoE stacks that the budget declines. The rows were
+`pp2048` at `-b 2048 -ub 2048`, over the 8-thread CPU backend with its weight repack on:
+
+| Model | GGUF | NPU, t/s | Speedup over the CPU |
+|---|---|---:|---:|
+| Phi-4 (14B) | `Q4_K_M` | 21.9 | 4.0x |
+| Qwen3.6-27B | `Q4_K_M` | 11.5 | 3.8x |
+| DeepSeek-V2-Lite | `Q4_K_M` | 43.4 | 1.83x |
+| gpt-oss-20b | MXFP4 | 37.8 | 2.29x |
+
+On the MoE rows the mean of the three repetitions agreed with the last repetition within 0.3%. The
+one-time expert conversion therefore did not reach the timed repetitions. gpt-oss-20b placed 62 of
+its 72 stacks. Gemma-4-12B under `ROCKET_QUANT_RESIDENT=auto`, at the default `-ub`, measured 26.45
+t/s at `pp512` on `Q8_0` and 26.25 on `Q4_K_M`, 3.1x and 3.8x the CPU backend. Its weights were
+92-95% resident, under a minimum of the reserve alone.
+
+The Performance section's `Q4_K_M` rows are the `pp512` rows of the residency table. The CPU rates
+beside them are one process per model with the repack on, two repetitions each. The MoE rows divide
+the last build's budget figures by the first build's experts-on-CPU rates, both at
+`-b 2048 -ub 2048`. The experts-on-CPU rate is the same on either build at those lengths, where the
+quantized dense matmuls offload on both [expected].
 
 The figures this series replaced were measured at ~816 MHz. The F16 rows were 2026-07 sessions
 and the quantized ones 2026-09-29 on llama.cpp b11242. They gave 1.9-3.5x on the dense rows and
@@ -88,9 +148,9 @@ The interactive turns are computed from the series' rates, not timed as turns. T
 turn they replaced was a 2026-07-01 session at ~816 MHz. It took 299 s, 96 s and 118 s to the
 first token, and 445 s, 236 s and 170 s in total.
 
-The MoE rows replaced the 2026-09-29 build. The expert route after that build measured 1.09-1.10x
-its NPU prefill on gpt-oss-20b at `pp512`: 24.90-25.23 t/s. On DeepSeek-V2-Lite at `pp2048` it
-measured 1.09-1.14x: 32.69-32.83 t/s. Both were NPU only, at governor `ondemand`
+The 2026-11-01 MoE rows had replaced the 2026-09-29 build. The expert route after that build
+measured 1.09-1.10x its NPU prefill on gpt-oss-20b at `pp512`: 24.90-25.23 t/s. On DeepSeek-V2-Lite
+at `pp2048` it measured 1.09-1.14x: 32.69-32.83 t/s. Both were NPU only, at governor `ondemand`
 [HW sweep 2026-10-09]. That route also halves DeepSeek-V2-Lite's one-time expert conversion.
 
 The boot-loader figures in the README's Requirements are one RK1 at 1028 MHz under three boot
@@ -127,6 +187,8 @@ against 24.02 ms at 928 MHz [HW sweep 2026-10-19].
 
 ## TUNING
 
+### Threads and residency
+
 The `taskset 0xf0 -t 4` prefill figures are three rotated passes on three models, with the NPU
 half identical in every configuration. They give 1.126x on Qwen3.5-0.8B F16, 1.062x on Qwen3.5-9B
 `Q4_K_M` under quantized residency and 1.062x on Gemma-4-12B F16. Plain `taskset 0xf0` at 8 threads
@@ -136,9 +198,12 @@ The decode figures are the README section's table above. An earlier record had p
 slower on Gemma-4-12B F16, with no protocol or raw data kept. On b11539 the same GGUF decodes 1.33x
 faster pinned at `-t 4`. Whether that record ran 8 threads on the four A76 cores is not known.
 
-The CPU-only prefill comparison is one process per thread count at `pp512`, governor
-`performance`, before the series [HW 2026-11-01]. SmolVLM2-2.2B F16 ran at 30.94 t/s at 8 threads
-and 29.63 at 4 on the A76s, 1.04x. Ministral-3-8B `Q4_K_M` ran at 10.29 and 9.34, 1.10x.
+The CPU-only prefill comparison is one process per thread count at `pp512`, governor `performance`,
+before the series [HW 2026-11-01]. SmolVLM2-2.2B F16 ran at 30.94 t/s at 8 threads and 29.63 at 4
+on the A76s, 1.04x. Ministral-3-8B `Q4_K_M` ran at 10.29 and 9.34, 1.10x. The crossovers' CPU
+configurations give the 8-thread rate over the 4-thread one at 256 rows. It is 1.08x on Phi-4-mini,
+and 1.11x on Ministral-3-8B and Qwen3.5-9B. It is 0.98x on Llama-3.2-3B `Q4_K_M`, 0.94x on its
+`Q8_0` and 0.88x on Qwen3.5-0.8B [HW sweep 2026-11-29].
 
 The `ROCKET_F16_RESIDENT` table pairs the default and resident fp16 configurations of the
 quantization table's series, below, each ratio within one pass. The teardown report put every
@@ -166,14 +231,54 @@ The residency cache's key includes the content fingerprint because the scheduler
 addresses across weights. A cache keyed on the address served one weight's packed tiles for
 another, and the model produced gibberish.
 
-The quantized-residency comparison over seven models is three rotated passes per configuration.
-The Qwen3.5-9B `Q4_K_M` table is three rotated passes, with the ratios paired within a pass. Its
-`auto` at the default `-ub` row is a second session [HW sweep 2026-08-31], whose streamed default
-measured 19.10 t/s. The residency table against F16 is three rotated passes per
-configuration, each figure the mean of the three. Its `Q4_K_M` columns are one series
-[HW sweep 2026-08-31], and its F16 column a second series on the same llama.cpp build
-[HW sweep 2026-08-29]. The second series' streamed `Q4_K_M` figures agree with the first's within
-0.7%.
+The `auto` residency table and the micro-batch table are the series of 2026-11-29 and 2026-11-30.
+The streamed configuration of the backend of 2026-11-24 ran in the same passes at `pp512`. Over it,
+the streamed default of the first build measured:
+
+| Model, `Q4_K_M` | Streamed default over the backend of 2026-11-24, `pp512` |
+|---|---:|
+| Qwen3.5-0.8B | 1.13-1.16x |
+| SmolVLM2-2.2B | 1.40-1.41x |
+| Ministral-3-3B | 1.46x |
+| Llama-3.2-3B | 1.48x |
+| Phi-4-mini | 1.49x |
+| Qwen3.5-9B | 1.49-1.55x |
+| Gemma-4-12B | 1.52x |
+| Ministral-3-8B | 1.55x |
+| Qwen3.6-27B | 1.54-1.56x |
+| Phi-4 (14B) | 1.58x |
+
+On Qwen3.5-0.8B the F16 rate varies by 13% between processes and the streamed `Q4_K_M` one by 7%,
+so its ratios spread more than the others'. On Qwen3.5-9B a process's streamed rate varies by 4%.
+
+The tables these replaced compared `auto` with the streamed default of earlier builds, which
+dequantized at five times the cost. On seven models of 1.8-11.9 B `auto` at the default `-ub`
+measured 1.35-1.75x that default, and 1.00-1.66x combined with `-b 2048 -ub 2048`. Those are three
+rotated passes per configuration [HW sweep 2026-08-29/31]. The Qwen3.5-9B `Q4_K_M` table was one of
+them:
+
+| Configuration | `pp2048`, t/s | Speedup over the streamed default |
+|---|---:|---:|
+| Streamed, default `-ub` | 19.14 | |
+| Streamed, `-b 2048 -ub 2048` | 27.26 | 1.424x |
+| `auto` with `-b 2048 -ub 2048` | 31.78 | 1.661x |
+| `auto`, default `-ub` | 33.45 | 1.752x |
+
+The `auto` at the default `-ub` row is a second session [HW sweep 2026-08-31], whose streamed
+default measured 19.10 t/s. On eleven models, `-b 2048 -ub 2048` alone measured 0.91-1.53x the
+default `-ub 512` on those builds. Eight A76 and A55 dequantization threads gave 1.33x the serial
+prefill at `-ub 512` and 1.19x at `-ub 2048` on a 9B `Q4_K` [HW sweep 2026-06-28].
+
+The resident `Q4_K_M` rates against resident F16, 0.95-1.00x on three models of 3-4 B, come from
+two series on llama.cpp b10558 at governor `performance`. The `Q4_K_M` columns are one
+[HW sweep 2026-08-31], and the F16 column the other [HW sweep 2026-08-29]. Their streamed `Q4_K_M`
+figures agree within 0.7%:
+
+| Model | `Q4_K_M` streamed, t/s | `Q4_K_M` resident, t/s | F16 resident, t/s |
+|---|---:|---:|---:|
+| Llama-3.2-3B | 39.20 | 57.72 | 60.54 |
+| Ministral-3-3B | 34.60 | 50.00 | 52.04 |
+| Phi-4-mini | 35.94 | 54.18 | 54.40 |
 
 An earlier build measured residency on Qwen3.5 at `pp2048` [HW sweep 2026-06-28]:
 
@@ -190,7 +295,10 @@ The 0.8B resident row's `-ub` was not recorded. On the 9B, residency was 1.56x, 
 default budget measured 19.3 t/s on the 9B `Q4_K`, against 22.1 t/s streamed, at `pp2048` and
 `-ub 2048`.
 
-The `ROCKET_DEQUANT_THREADS` gains compare the threaded and serial configurations in one session.
+The `ROCKET_DEQUANT_THREADS` gains pair one thread with the default four within a pass of three
+rotated passes.
+
+### Defaults and the offload threshold
 
 The defaults table's first three rows are steps on Gemma-4-12B F16 at `pp2048`. Each was added to
 the one before it, on builds from 2026-06 and 2026-07:
@@ -244,6 +352,8 @@ thresholds rotated. The beam steps are whisper.cpp's `batchd` time, the M=5 call
 thresholds of 4, 8 and 32. At a threshold of 4, `ROCKET_MM_PROFILE` put whisper-small's weight
 pack at 13.0 s, against 1.0 s at a threshold of 8. With SPLL unprogrammed, the beam steps at 4
 measured 2.3x their CPU time and the transcription 1.40x as long.
+
+### Attention and speech
 
 The attention context table ran two passes with the configurations rotated, on the first RK1
 [HW sweep 2026-11-21]. The 8K and 16K tests ran one repetition with `--no-warmup`, after the
@@ -309,38 +419,62 @@ The table replaced figures at ~816 MHz with SPLL unprogrammed and CPU governor `
 [HW sweep 2026-09-30]. A threshold of 4 then tied the CPU at 1.3-1.8 s and ran 1.18-1.73x its
 speed at 2-6 s, freeing 34-61% of the CPU core-seconds.
 
-The `ROCKET_MIN_M_QUANT` table ran one micro-batch of M rows on the first RK1 [HW sweep 2026-11-21].
-Two passes ran eleven configurations, rotated by one each pass. The CPU configuration ran without
-the backend. The resident configuration's teardown lines showed 0% resident at 128 and 192 rows, and
-all 197 weights (12896 MB) resident from 256 rows, at 44.7-46.0 t/s. Qwen3.6-27B ran the streamed
-and CPU configurations only, on 2026-11-22. The crossover interpolates linearly between 128 and 192
-rows.
+### Quantized offload and dequantization
 
-The default of 256 was checked on the backend of 2026-11-22 [HW sweep 2026-11-22]. Qwen3.5-9B
-`Q4_K_M` ran a 256-row prompt at the default `-b` and `-ub` with `--repack 0`, at 15.83-15.93 t/s.
-The CPU backend with its repack on ran 10.76-10.77 t/s, for 1.472x and 1.479x in two rotated
-passes. A `ROCKET_MM_PROFILE` process confirmed the offload. The table's streamed 256-row
-configuration measured 15.93-16.07 t/s.
+The `ROCKET_MIN_M_QUANT` table ran `llama-bench` at `-p 24,32,48,64,96,128,192,256`, each prompt
+one micro-batch. Three NPU processes per model were interleaved with one process of each CPU
+configuration [HW sweep 2026-11-29]. The NPU read the weights from host buffers. The registered
+repacked case is therefore the CPU's repacked kernel, not a host that registers the bytes. At 24
+and 32 rows the 8 unpinned threads were slower than the 4 pinned ones on every model. The default
+of 48 was checked on Llama-3.2-3B `Q4_K_M`: 23.6-23.7 t/s at 48 rows, 48.4-48.8 at 128 and
+90.8-91.2 at `pp512`.
 
-The table replaced a crossover of ~360 rows on 9B and 27B `Q4_K` [HW sweep 2026-06-28]. That
-measurement ran at ~816 MHz with a serial dequantization, against a CPU backend without the weight
-repack. A 2026-11-02 measurement at 928 MHz with SPLL unprogrammed put the 9B's crossover at
-~145 rows.
+The tail-length table ran three passes, with the two thresholds and the default in rotated order
+and two repetitions each. At `ROCKET_MIN_M_QUANT=96` the 600-token prompt measures 50.7-50.8 t/s
+and the 640-token one 75.0-75.1.
+
+The table replaced a 256-row threshold fitted to the slower dequantization. Its crossovers were
+142-143 rows on Qwen3.5-9B `Q4_K_M` and 137 on Qwen3.6-27B [HW sweep 2026-11-21/22]. At ~816 MHz
+with a serial dequantization the crossover was ~360 rows on 9B and 27B `Q4_K`
+[HW sweep 2026-06-28]. At 928 MHz with SPLL unprogrammed it was ~145 rows on the 9B
+[HW sweep 2026-11-02].
 
 The `ROCKET_FA_THREADS` walk times are from `ROCKET_FA_TIMING=1` with `llama-bench -v`. Two
 processes a setting ran Gemma-4-12B F16 at `pp2048 -fa 1`, pinned to the A76 cores, in rotated
 order. Each process runs two prefills, so a printed total is halved. The scalar conversions' walks
-took 6.3-6.4 s per prefill in the same runs: 4.5 s gathering and 1.9 s scattering. The wall ratios
-pair five runs within a pass, with no memory reset, on an RK1 at 927.5 MHz
-[HW sweep 2026-11-29]. The scalar form's own sweep measured 5.80, 3.17 and 1.87 s at 1, 2 and
-4 workers [HW sweep 2026-09-07].
+took 6.3-6.4 s per prefill in the same runs: 4.5 s gathering and 1.9 s scattering. The prefill
+ratios pair five runs within a pass, with no memory reset, on an RK1 at 927.5 MHz
+[HW sweep 2026-11-29]. The scalar form's own sweep measured 5.80, 3.17 and 1.87 s at 1, 2 and 4
+workers [HW sweep 2026-09-07].
 
-The streamed dequantization's before and after are the scalar and the NEON conversion. Both
-ran on llama.cpp b11539 with the same `librocketnpu`, on an RK1 at 927.5 MHz
-[HW sweep 2026-11-29]. Every model ran three passes with the two builds in rotated order, after one discarded process.
-There was no memory reset. `ROCKET_MM_PROFILE` on Llama-3.2-3B `Q4_K_M` put `weight_dequant` at
-19.79 s before and 3.95 s after, over six `pp512` prefills. `llama-perplexity` over wikitext-2, six
-512-token chunks, printed the same value at every chunk on both builds, each run twice.
+The Llama-3.2-3B F16 pairs ran at `pp4096 -fa 1`, with the two settings in alternating order over
+five passes, on the RK1 at 1028 MHz. They measured 1.032x, 1.017x, 1.032x, 1.015x and 1.016x,
+90.8-91.9 t/s at 1 worker against 93.0-93.8 at 4.
+
+The streamed dequantization's before and after are the scalar and the NEON conversion. Both ran on
+llama.cpp b11539 with the same `librocketnpu`, on an RK1 at 927.5 MHz [HW sweep 2026-11-29]. Every
+model ran three passes with the two builds in rotated order, after one discarded process. There was
+no memory reset. The NPU reads the weights from host buffers at the default `-ub`:
+
+| Model | Streamed before, t/s | Streamed, t/s | Speedup |
+|---|---:|---:|---:|
+| Llama-3.2-3B `Q4_K_M` | 62.3-62.5 | 91.9-92.1 | 1.473-1.475x |
+| Llama-3.2-3B `Q8_0` | 62.7-63.1 | 92.9-93.2 | 1.476-1.478x |
+| Qwen3.5-9B `Q4_K_M` | 24.5-25.2 | 36.1-36.5 | 1.44-1.47x |
+| Gemma-4-12B `Q4_K_M` | 16.4-16.7 | 24.4-25.3 | 1.46-1.53x |
+
+`ROCKET_MM_PROFILE` on Llama-3.2-3B `Q4_K_M` put `weight_dequant` at 19.79 s before and 3.95 s
+after, over six `pp512` prefills. `llama-perplexity` over wikitext-2, six 512-token chunks, printed
+the same value at every chunk on both builds, each run twice.
+
+The decode figures after an `auto` prefill are one process per configuration of
+`llama-bench -p 512 -pg 512,24` on Gemma-4-12B `Q8_0`, with `-pg 512,32` on Phi-4. The decode time
+is the combined run's time less the prefill's. The reserve-alone Gemma process ran on the first
+build. It pulled 156 MB/s of reads off the NVMe, and 24 tokens had not finished in 48 minutes, when
+it was stopped. Qwen3.6-27B's prefill with the reserve alone measured 5.30 t/s at `pp512` and 7.28
+at `pp2048`, one process with 42% of its weights resident.
+
+### int8 and the host conversions
 
 The quantization table's configurations ran on one build, selected by environment alone, on the
 second RK1 at 1028 MHz [HW sweep 2026-11-21]. Each process followed a memory reset and a discarded
@@ -440,6 +574,36 @@ The Whisper encoder speedups at the defaults, which the README also gives, divid
 backend's encode time by the default configuration's within each pass. They come from the
 encoder-attention series under [TUNING](#tuning).
 
+The quantized Whisper figures ran whisper.cpp v1.9.5's `whisper-cli` at `-bs 5 -nt`, 4 threads
+pinned to the A76 cores [HW sweep 2026-11-30]. The audio is two LibriSpeech clips of about four
+minutes, one per speaker. Two passes ran every configuration, and they agree within 2% on every
+encode time. The encode times, in seconds:
+
+| `ggml-small` | Backend of 2026-11-24 | Default | `ROCKET_MIN_M_QUANT=256` |
+|---|---:|---:|---:|
+| F16, one attention thread | Not measured | 14.7 | Not applicable |
+| F16, four attention threads (the default) | Not measured | 14.5 | Not applicable |
+| `q8_0` | 20.0 | 18.5-18.6 | 18.5-18.6 |
+| `q5_1` | 17.1-17.4 | 14.7-14.8 | 14.7-14.8 |
+
+`q5_1` at `ROCKET_FA_THREADS=1` and the 256-row threshold takes 15.0-15.1 s. The word error rates:
+
+| Clip | F16 | `q8_0`, every configuration | `q5_1`, backend of 2026-11-24 and `=256` | `q5_1`, default |
+|---|---:|---:|---:|---:|
+| 644 words | 1.24% (8) | 1.24% (8) | 1.40% (9) | 1.55% (10) |
+| 659 words | 5.16% (34) | 13.81% (91) | 12.29% (81) | 12.29% (81) |
+
+The `q8_0` transcripts are byte-identical across all three configurations on each clip. At the
+256-row threshold, the `q5_1` transcripts of the current build match the backend of 2026-11-24's.
+At the default they differ by one word on the first clip. The decoder's prompt passes offload at
+the 48-row threshold, and the `q5_1` prompt time falls from 10.3-10.8 s to 5.3-5.5 s.
+
+The whole `q5_1` transcription falls from 82.3-82.5 s to 73.8-74.2 s on the first clip, and from
+85.5 s to 79.9-81.0 s on the second. Two speakers and one model are the whole check.
+
+On a clip of six 30 s windows, three passes of F16 encodes took 10.6-10.7 s at four attention
+threads and 10.8-10.9 s at one, with identical transcripts. The third build ran them.
+
 The Ministral-3-8B and Gemma-4-12B tables replaced 2026-07-01 and 2026-07-02 sessions at ~816 MHz.
 Their quantized rows ran at `-b 2048 -ub 2048`, against a CPU backend without the weight repack. On
 those sessions the F16 speedup narrowed with `M`, from 3.8x to 3.1x on the 8B and from 3.6x to
@@ -467,44 +631,96 @@ SPLL unprogrammed. The fp16 route ran at 13.18 t/s with ~10.5 GB of weights. Res
 
 ## MOE
 
-The gpt-oss-20b default column is the mean of six runs, which spanned 20.5-22.8 at `pp512` and
-26.9-28.7 at `pp2048` with identical placement. The `ROCKET_MOE=0` configuration was stable to
-±0.05 across the same rebuilds, which places the spread in the default configuration rather than
-in the board.
+The figures of 2026-11-29 ran two passes per configuration, with the second in reverse order.
+`llama-bench` ran `pp128`, `pp256` and `pp512` at the default `-ub` with three repetitions, and
+`pp2048` at `-b 2048 -ub 2048` with two. Qwen3-30B-A3B ran one repetition at `pp2048` and two at
+`pp512`. The steady figure is the mean of the repetitions after the first, so the warm-up's ingest
+is outside it. On gpt-oss-20b and DeepSeek-V2-Lite the 128, 256 and 512-token tests ran in one
+process.
 
-The `ROCKET_MOE=1` gains of 6-13% at `pp512` and 18-21% at `pp2048` span two measurements, the
-table's 13% and 21% among them. A third, over three rotated passes, measured 19.7% at `pp2048`
-[HW sweep 2026-08-29]. The `pp512` half of the range is inside that configuration's own
-run-to-run spread.
+The all-resident, all-streamed, half-budget and experts-on-CPU configurations ran on the first
+build. The 128-token tests have their dense matmuls on the CPU there, because that build's
+threshold was 256 rows. The default's rates ran on the second build, and so do the budgets and the
+stream-threshold pairs. The default ratios of the results table divide one build's rate by the
+other's. The two builds' experts-on-CPU rates are equal at 256 tokens and above [expected].
+
+The streamed-threshold pairs set `ROCKET_MOE_STREAM_ROWS` to 0, 24 and 32 on the second build,
+whose default was 48. The 32 configurations are the current default's placement. The `pp2048` pairs
+of gpt-oss-20b and DeepSeek-V2-Lite used the 48-row default, which is the same placement at 256 and
+192 rows. The DeepSeek-V2-Lite pairs at 344 and 384 tokens, where `M_e` is 32 or 36, ran on the
+third build. They measured 37.0-37.1 and 39.6-39.8 t/s at 32 rows, and 37.1-37.2 and 40.0 at the
+default. At 0 they measured 32.7 and 33.3.
+
+On Qwen3-30B-A3B at `pp2048`, the second pass at 0 measured 20.0 t/s, against 23.3 in the first.
+The first build's default placement, the same configuration, measured 23.4-23.5. The table
+therefore gives the first pass alone. The pair's ratio in the second pass is 1.47x.
+
+On gpt-oss-20b the 9800 MB budget holds 25 stacks and, with `ROCKET_MOE=1`, 798 of its 2304
+experts, 43-46% of those exercised. On DeepSeek-V2-Lite the 7200 MB budget holds 1456-1463 of 4992,
+31% of those exercised. Those half-budget processes under `ROCKET_MOE=1` measured 1.40x, 2.28x and
+3.08x the experts-on-CPU baseline at 128, 256 and 512 tokens on gpt-oss-20b. They measured 0.77x,
+1.15x and 1.64-1.65x on DeepSeek-V2-Lite. At `-ub 2048` they measured 3.81-3.82x and 1.60-1.61x.
+
+The perplexity runs are one process per configuration at `-c 2048 -b 2048 -ub 2048 --chunks 3` on
+wikitext-2, with `--no-repack`. The experts-on-CPU, default and all-streamed (256 MB) values were
+7.0698, 7.0711 and 7.0701 on DeepSeek-V2-Lite, and 1052.0, 1083.7 and 1071.0 on gpt-oss-20b. On
+Qwen3-30B-A3B the experts-on-CPU, resident-only and default values were 8.3027, 8.3361 and 8.3571.
+The sample is three chunks.
+
+The MOE.md figures these replaced:
+
+| Date | What was measured | Value |
+|---|---|---|
+| 2026-08-27 | gpt-oss-20b at `-b 2048 -ub 2048`, on an earlier expert route, unrepacked CPU / `ROCKET_MOE=0` / default / `ROCKET_MOE=1`, t/s | `pp512`: 12.17, 14.08, 22.0 and 24.81. `pp2048`: 11.80, 13.62, 28.1 and 34.01 |
+| 2026-08-27 | gpt-oss-20b under `ROCKET_MOE_CACHE_MB` of `auto` (24672), 26000 and 28000 MB, stacks placed and prefill gain over `auto` at `pp512` and `pp2048` | 63, 66 (+4.3%, +5.1%) and 71 (+8.3%, +14.1%). At 28000 MB the default reached 79% of `ROCKET_MOE=1`'s gain at `pp2048` |
+| 2026-08-28 | Qwen3-30B-A3B at `-ub 4096`, prefill against the experts-on-CPU baseline, at 12000, 18000-21000, `auto` (24425) and 28000 MB | 1.032x (38 stacks), 1.046x (58-67), 1.014x (79) and 0.999x (90). With SPLL programmed, `auto` measured 1.19-1.21x at `pp4096` [HW sweep 2026-11-24] |
+| 2026-11-02 | gpt-oss-20b at `pp512` and the default `-ub`, 64-row bucket minimum, SPLL unprogrammed | 31.3-34.1 t/s, 1.97-2.00x the CPU backend with its repack on and 2.17-2.21x the experts-on-CPU baseline, which is 0.90-0.91x that CPU backend |
+| 2026-11-24 | gpt-oss-20b at `pp2048` and `-b 2048 -ub 2048`, with 63-64 stacks placed | 2.69-2.71x the experts-on-CPU baseline |
+| 2026-07-03 | DeepSeek-V2-Lite `Q4_K_M`, `-b 2048 -ub 2048`, unrepacked CPU and the NPU with the experts on the CPU, t/s at `pp512`, `pp1024` and `pp2048` | 20.37, 19.92 and 19.01 against 24.04, 24.85 and 23.87 |
+| 2026-11-24 | DeepSeek-V2-Lite, the routed experts offloaded | 1.48x the experts-on-CPU baseline at `pp2048` and the default `-ub`. 1.69-1.72x at `-b 2048 -ub 2048` |
+| 2026-11-24 | Qwen3-30B-A3B, the 80 placed stacks offloaded and the others on the CPU | 1.14-1.16x the experts-on-CPU baseline at `pp2048` and the default `-ub`. 1.22-1.24x at `-b 2048 -ub 2048`. `ROCKET_MOE=1` 1.08x with 61% resident |
+| 2026-11-29 | DeepSeek-V2-Lite at `pp512`, every expert on the streamed route, the build before the streaming default | 38.1-38.9 t/s, 1.48x the experts-on-CPU baseline's 26.0 and 0.67x the native-quant route's 53.6-58.7, 8 unpinned threads |
+| 2026-07-14 | gpt-oss-20b at `pp512`, 82% of the experts resident | 12.19 t/s, below the 14.11 with the experts on the CPU |
+| 2026-08-27 | gpt-oss-20b at `pp512`, `ROCKET_MOE=1` at an induced 12 GB budget, 52% resident, against the default's 30 whole stacks | 13.63 t/s against 14.08 with the experts on the CPU, and 17.02 for the default |
+
+On a slower form of the streamed route, the streamed remainder took 12% of a `pp2048` prefill's
+time and 43% of a `pp512` one's.
+
+The 2026-08-27 gpt-oss-20b default figures are the mean of six runs, which spanned 20.5-22.8 at
+`pp512` and 26.9-28.7 at `pp2048` with identical placement. The `ROCKET_MOE=0` configuration was
+stable to ±0.05 across the same rebuilds, which places the spread in the default configuration
+rather than in the board.
+
+The `ROCKET_MOE=1` gains of 6-13% at `pp512` and 18-21% at `pp2048` over the default span two
+measurements, the table's 13% and 21% among them. A third, over three rotated passes, measured
+19.7% at `pp2048` [HW sweep 2026-08-29]. The `pp512` half of the range is inside that
+configuration's own run-to-run spread.
 
 At llama.cpp's default `-ub 512`, the default placement on gpt-oss-20b measured 22.2 t/s at
 `pp512` (range 21.7-22.7) and 22.5 at `pp2048` (range 22.4-22.8). With the experts on the CPU it
 measured 14.13 and 13.53 [HW sweep 2026-08-27].
 
-The current-route figures come from a 2026-10-09 comparison against the build before it, NPU
-configuration only. On that earlier build, gpt-oss-20b measured 22.78-22.99 t/s at `pp512` at an
-unchanged ingest. DeepSeek-V2-Lite measured 28.82-29.99 t/s at `pp2048`, and its ingest fell from
-38.3-38.8 s to 18.2-18.4 s inside the same runs. The comparison measured no CPU ratio.
+A 2026-10-09 comparison against the build before it ran the NPU configuration only. On that earlier
+build, gpt-oss-20b measured 22.78-22.99 t/s at `pp512` at an unchanged ingest. DeepSeek-V2-Lite
+measured 28.82-29.99 t/s at `pp2048`, and its ingest fell from 38.3-38.8 s to 18.2-18.4 s inside
+the same runs. The comparison measured no CPU ratio.
 
 The three `llama-bench` ingest repetitions on gpt-oss-20b at `pp512` measured 22.60, 22.51 and
 21.27 s in one run [HW sweep 2026-10-09]. That run exercised 1629 experts, where a one-repetition
 run exercises 1575.
 
-The 99% residency of gpt-oss-20b on a 31 GiB board holds for the current resident layout. An
-earlier layout used 35% of the resident bytes on tile padding and did not reach it.
-
-The gpt-oss-20b budget table is one `-r 3` process per budget, so each gain is a single
+The 2026-08-27 budget figures are one `-r 3` process per budget, so each gain is a single
 measurement. A single process on this board can sit ~10% off the level its configuration repeats
-at. The `pp512` column also sits inside a ±1.4-2.1 t/s within-process spread. The table therefore
-resolves only the direction: on this model, more stacks are faster. The stack counts are exact.
+at. The `pp512` column also sits inside a ±1.4-2.1 t/s within-process spread. The stack counts are
+exact.
 
-The Qwen3-30B-A3B plateau row is pooled over seven processes, `auto` over three (rep sd ±0.6), and
-the 12000 MB and 28000 MB rows are one process each (28000 MB rep sd ±1.02). The 3.2% step from the
-plateau to `auto` is the only difference deep enough to quote as a size. It is inside the board's
-8-13% per-process spread, and resolving it at 3 sigma needs 27 rotated passes. At 28000 MB the
-0.999x shows one process at parity. The sizing formula's headroom term is its one free parameter,
-chosen to match the plateau. The formula is therefore consistent with the plateau, not an
-independent prediction of it.
+The 2026-08-28 Qwen3-30B-A3B plateau figure is pooled over seven processes, `auto` over three (rep
+sd ±0.6), and the 12000 MB and 28000 MB figures are one process each (28000 MB rep sd ±1.02). The
+3.2% step from the plateau to `auto` is the only difference deep enough to quote as a size. It is
+inside the board's 8-13% per-process spread, and resolving it at 3 sigma needs 27 rotated passes.
+At 28000 MB the 0.999x shows one process at parity. The sizing formula's headroom term is its one
+free parameter, chosen to match the plateau. The formula is therefore consistent with the plateau,
+not an independent prediction of it.
 
 With the page cache dropped first, three processes requesting 24679, 26000 and 28000 MB admitted
 9539, 10032 and 10810 experts. A repeat of the `auto` configuration came within 13 experts of a
