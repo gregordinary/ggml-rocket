@@ -47,15 +47,18 @@ static bool mm_supported(ggml_backend_dev_t dev, int K, int N, int M, ggml_type 
 // The same 2D mul_mat with one op_params slot written: a precision declaration (ggml.h,
 // [TAG_GGML_PREC]; slot 0 the accumulator, 3 the activation) or the op hint (slot 1). The slot
 // is written directly rather than through ggml_prec_set_*, which ggml before 0.25 lacks, so the
-// case builds against every host this backend supports.
+// case builds against every host this backend supports. `scale_src`, when given, is the source
+// slot a quantization scale is attached at (ggml_mul_mat_ext's 2 for the weight's, 3 for the
+// activation's).
 static bool mm_declared(ggml_backend_dev_t dev, int K, int N, int M, ggml_type wt,
-                        int slot, int32_t value) {
+                        int slot, int32_t value, int scale_src = 0) {
     ggml_init_params ip = { ggml_tensor_overhead()*4 + ggml_graph_overhead(), NULL, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * W = ggml_new_tensor_2d(ctx, wt, K, N);
     ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
-    ggml_tensor * dst = ggml_mul_mat(ctx, W, X);
+    ggml_tensor * dst = rk_mul_mat(ctx, W, X);
     ((int32_t *) dst->op_params)[slot] = value;
+    if (scale_src) dst->src[scale_src] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
     bool ok = ggml_backend_dev_supports_op(dev, dst);
     ggml_free(ctx);
     return ok;
@@ -141,7 +144,7 @@ static bool moe_supported(ggml_backend_dev_t dev, int K, int N, int n_expert, in
     if (name) ggml_set_name(as, name);
     ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, b_slots, n_tokens);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
-    ggml_tensor * dst = ggml_mul_mat_id(ctx, as, b, ids);
+    ggml_tensor * dst = rk_mul_mat_id(ctx, as, b, ids);
     if (src1_prec) ((int32_t *) dst->op_params)[3] = src1_prec;   // the activation's slot
     if (acc_prec)  ((int32_t *) dst->op_params)[0] = acc_prec;    // the accumulator's slot
     if (edit) edit(dst);
@@ -208,6 +211,14 @@ static int moe_child(const char * moe, const char * budget_mb) {
                              "blk.23.ffn_gate_up_exps.weight", 8, 0, 15) == !rk76,
                rk76 ? "MoE: NVFP4 experts, acc BF16 declared -> CPU (rk3576)"
                     : "MoE: NVFP4 experts, acc BF16 declared -> offload (int8 native, pre-scaled fallback)" );
+        // A scale operand (ggml_mul_mat_id_ext's src[3] and src[4]) is applied by no route.
+        for (int slot = 3; slot <= 4; slot++) {
+            CHECK( !moe_supported(dev, 2304, 2304, 32, NT, GGML_TYPE_NVFP4,
+                                  "blk.24.ffn_gate_up_exps.weight", 8, 0, 15, 1,
+                                  [slot](ggml_tensor * d) { d->src[slot] = d->src[1]; }),
+                   slot == 3 ? "MoE: NVFP4 experts, weight scale operand -> CPU"
+                             : "MoE: NVFP4 experts, activation scale operand -> CPU" );
+        }
         // A quantized expert stack that fits: the native-quant route, which is the only MoE
         // route measured to WIN. RK3576 declines it -- there is no encoder for this
         // datapath on that part, so claiming it would hand the scheduler host-reference work.
@@ -592,6 +603,11 @@ int main() {
            rk76 ? "NVFP4 leaf, acc BF16 declared -> CPU (no dequant->fp16 on rk3576)"
                 : "NVFP4 leaf, acc BF16 declared -> offload (pre-scaled dequant->fp16)" );
     CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 10), "NVFP4 leaf, acc F32 declared  -> CPU" );
+    // A scale operand, which llama.cpp attaches to every NVFP4 matmul from a3869501 on: no route
+    // applies it, so the op stays on the CPU.
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 15, 2), "NVFP4 leaf, weight scale operand -> CPU" );
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_NVFP4, 0, 15, 3), "NVFP4 leaf, activation scale operand -> CPU" );
+    CHECK( !mm_declared(dev, K, N, Mq, GGML_TYPE_Q8_0,  0, 0,  2), "Q8_0 leaf, weight scale operand -> CPU" );
     CHECK(  mm_declared(dev, K, N, M, GGML_TYPE_F16, 0, 20), "acc F16 declared   -> offload" );
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 3, 10), "src1 F32 declared  -> CPU (the activation is converted)" );
     CHECK( !mm_declared(dev, K, N, M, GGML_TYPE_F16, 3, 15), "src1 BF16 declared -> CPU" );

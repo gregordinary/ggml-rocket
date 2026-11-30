@@ -8018,8 +8018,8 @@ static bool rocket_op_prescale(const ggml_tensor * op) {
 // no pre-scale. An F16, F32 or BF16 weight does reach them, so it stays declined, and so does any
 // weight on the RK3576, whose only route quantizes to int8 through a per-column requant.
 // llama.cpp declares BF16 on every MUL_MAT and MUL_MAT_ID whose weight is NVFP4: the GGUF keeps
-// each tensor's global scale as a separate F32 tensor applied after the matmul, so the raw
-// product runs to fp16's limit and past it.
+// each tensor's global scale as a separate F32 tensor, so the raw product runs to fp16's limit and
+// past it. Hosts before a3869501 apply the scale in a later op; see THE QUANTIZATION SCALES.
 //
 // THE ACTIVATION. Declined when the declared rank is above rocket_src1_route_rank. llama.cpp
 // declares F32 for Mistral4's routed-expert down-projection, whose activation "can exceed F16
@@ -8031,7 +8031,19 @@ static bool rocket_op_prescale(const ggml_tensor * op) {
 // Walsh-Hadamard transform, O(n log n) a row and exact in f32; here it would be a dense n x n
 // fp16 GEMM. llama.cpp tags the rotation it applies around a QUANTIZED KV cache (-ctk / -ctv
 // with a quantized type) and DeepSeek's lightning indexer; with an F16 cache it builds none.
+//
+// THE QUANTIZATION SCALES. Declined. From llama.cpp a3869501 (2026-11-27) an NVFP4 or FP8 weight's
+// scale is an operand of the matmul itself (ggml_mul_mat_ext: src[2], and src[3] for the
+// activation's; ggml_mul_mat_id_ext: src[3] and src[4]), which ggml applies to the result. No route
+// here reads either, so a claimed op would return the unscaled product. Before that commit the
+// slots are always null.
+static bool rocket_op_has_scale(const ggml_tensor * op) {
+    const int first = op->op == GGML_OP_MUL_MAT_ID ? 3 : 2;
+    return op->src[first] || op->src[first + 1];
+}
+
 static bool rocket_prec_declines(const ggml_tensor * op) {
+    if (rocket_op_has_scale(op)) return true;
     if (rocket_op_prescale(op)) {
         const ggml_tensor * a = op->src[0];
         const bool met = ggml_get_op_params_i32(op, 0) >= RK_PREC_BF16

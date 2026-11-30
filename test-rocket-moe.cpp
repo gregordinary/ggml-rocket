@@ -138,7 +138,7 @@ static bool run(ggml_backend_t backend, const moe_case & c, const char * wname,
     ggml_tensor * Ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,  c.n_used, c.n_tokens);
     if (!c.unnamed) ggml_set_name(As, wname);
     ggml_set_input(As); ggml_set_input(B); ggml_set_input(Ids);
-    ggml_tensor * dst = ggml_mul_mat_id(ctx, As, B, Ids);     // -> [N, n_used, n_tokens]
+    ggml_tensor * dst = rk_mul_mat_id(ctx, As, B, Ids);       // -> [N, n_used, n_tokens]
     if (c.acc) ((int32_t *)dst->op_params)[0] = c.acc;        // the accumulator's slot
     ggml_set_output(dst);
 

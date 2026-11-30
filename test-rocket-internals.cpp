@@ -17,6 +17,7 @@
  * ggml-rocket library. Nothing here opens the NPU, so it runs on any host, CI included.
  */
 #include "ggml-rocket.cpp"
+#include "test-common.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1389,16 +1390,16 @@ static void test_nvfp4_bf16(void) {
         auto mm = [&](ggml_type wt, int64_t K, int32_t acc) {
             ggml_tensor * w = ggml_new_tensor_2d(c, wt, K, 128);
             ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, K, 256);
-            ggml_tensor * o = ggml_mul_mat(c, w, x);
+            ggml_tensor * o = rk_mul_mat(c, w, x);
             ((int32_t *)o->op_params)[0] = acc;
             return o;
         };
         ggml_tensor * as  = ggml_new_tensor_3d(c, GGML_TYPE_NVFP4, 2304, 2304, 8);
         ggml_tensor * b   = ggml_new_tensor_3d(c, GGML_TYPE_F32, 2304, 1, 64);
         ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 64);
-        ggml_tensor * id15 = ggml_mul_mat_id(c, as, b, ids);
+        ggml_tensor * id15 = rk_mul_mat_id(c, as, b, ids);
         ((int32_t *)id15->op_params)[0] = 15;
-        ggml_tensor * id10 = ggml_mul_mat_id(c, as, b, ids);
+        ggml_tensor * id10 = rk_mul_mat_id(c, as, b, ids);
         ((int32_t *)id10->op_params)[0] = 10;
         const bool rk76 = rocket_rk3576_selected();
         CHECK(rocket_prec_declines(mm(GGML_TYPE_NVFP4, 2304, 15)) == rk76,
@@ -1416,6 +1417,19 @@ static void test_nvfp4_bf16(void) {
               rk76 ? "MUL_MAT_ID, NVFP4, acc BF16 -> declined (rk3576)"
                    : "MUL_MAT_ID, NVFP4, acc BF16 -> met");
         CHECK(rocket_prec_declines(id10), "MUL_MAT_ID, NVFP4, acc F32 -> declined");
+        for (int slot = 2; slot <= 3; slot++) {
+            ggml_tensor * o = mm(GGML_TYPE_NVFP4, 2304, 15);
+            o->src[slot] = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1);
+            CHECK(rocket_prec_declines(o), slot == 2 ? "MUL_MAT, weight scale operand -> declined"
+                                                     : "MUL_MAT, activation scale operand -> declined");
+        }
+        for (int slot = 3; slot <= 4; slot++) {
+            ggml_tensor * o = rk_mul_mat_id(c, as, b, ids);
+            ((int32_t *)o->op_params)[0] = 15;
+            o->src[slot] = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1);
+            CHECK(rocket_prec_declines(o), slot == 3 ? "MUL_MAT_ID, weight scale operand -> declined"
+                                                     : "MUL_MAT_ID, activation scale operand -> declined");
+        }
         CHECK(rocket_op_prescale(id15) && !rocket_op_prescale(mm(GGML_TYPE_NVFP4, 2304, 20))
                   && !rocket_op_prescale(mm(GGML_TYPE_NVFP4, 2304, 0)),
               "the pre-scale engages for a BF16 declaration and for nothing at F16 or undeclared");

@@ -97,7 +97,7 @@ static bool run_q(ggml_backend_t backend, int K, int N, int M, ggml_type wt,
     ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M); // input
     ggml_set_input(W); ggml_set_input(X);
     if (wname) ggml_set_name(W, wname);
-    ggml_tensor * dst = ggml_mul_mat(ctx, W, X);                    // -> [N, M]
+    ggml_tensor * dst = rk_mul_mat(ctx, W, X);                      // -> [N, M]
     if (acc) ((int32_t *)dst->op_params)[0] = acc;                  // the accumulator's slot
     ggml_set_output(dst);
 

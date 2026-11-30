@@ -37,6 +37,26 @@ static inline bool rk_is_rk3576(void) {
     return hw && hw->name && strcmp(hw->name, "rk3576") == 0;
 }
 
+// ggml_mul_mat / ggml_mul_mat_id without a weight scale, on any ggml. From llama.cpp a3869501 the
+// constructors abort on an NVFP4 weight that carries none, and the unscaled product is what the
+// backend's NVFP4 routes compute. The constructors read the weight's extents only, so it is built
+// as F32 and its type put back.
+static inline ggml_tensor * rk_mul_mat(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
+    const ggml_type t = a->type;
+    a->type = GGML_TYPE_F32;
+    ggml_tensor * dst = ggml_mul_mat(ctx, a, b);
+    a->type = t;
+    return dst;
+}
+static inline ggml_tensor * rk_mul_mat_id(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b,
+                                          ggml_tensor * ids) {
+    const ggml_type t = as->type;
+    as->type = GGML_TYPE_F32;
+    ggml_tensor * dst = ggml_mul_mat_id(ctx, as, b, ids);
+    as->type = t;
+    return dst;
+}
+
 // dst = mul_mat(W, X) on `backend`. W is [K,N] of `wtype` (F16 / BF16 / F32), X is F32
 // [K,M,B] (B==1 gives a plain 2D src1, B>1 a batched one); `out` receives the [N*M*B] f32
 // result. `Wf` is always f32 and is converted to `wtype` here.
