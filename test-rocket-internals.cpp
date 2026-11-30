@@ -393,7 +393,7 @@ static void test_convert_fanout(void) {
 
     // The fp16 route's activation pack and output unpack (whole tile and a column slice of a
     // wider fused output), each against a serial loop over the same per-row kernel.
-    bool pk = true, up = true, seg = true;
+    bool pk = true, up = true;
     for (int64_t M : Ms)
         for (int64_t K : Ks) {
             const std::vector<float> a = rk_test_rows(M, K, 0);
@@ -409,18 +409,9 @@ static void test_convert_fanout(void) {
             for (int64_t m = 0; m < M; m++) rk_unpack_row(p0.data() + m * K, u0.data() + m * K, K, s0[(size_t)m]);
             rocket_unpack_output(p0.data(), u1.data(), M, K, s0.data());
             up &= memcmp(u0.data(), u1.data(), u0.size() * sizeof(float)) == 0;
-
-            // A column slice [col0, col0+Ni) of that tile, read as a fused output of width K.
-            const int64_t col0 = K / 4, Ni = K / 2;
-            std::vector<float> g0((size_t)(M * Ni)), g1((size_t)(M * Ni), 7.0f);
-            for (int64_t m = 0; m < M; m++)
-                rk_unpack_row(p0.data() + m * K + col0, g0.data() + m * Ni, Ni, s0[(size_t)m]);
-            rocket_unpack_output_seg(p0.data(), K, col0, g1.data(), M, Ni, s0.data());
-            seg &= memcmp(g0.data(), g1.data(), g0.size() * sizeof(float)) == 0;
         }
     CHECK(pk,  "fp16 activation pack: values and scales bit-identical, M 1-517, K 64/3840/4096");
     CHECK(up,  "fp16 output unpack: bit-identical");
-    CHECK(seg, "fp16 fused-output column slice unpack: bit-identical");
 
     // The int32 dequant: each output row from its own accumulator row and scale.
     bool dq = true;
@@ -1023,6 +1014,111 @@ static void test_act_memo(void) {
 }
 
 // ---------------------------------------------------------------------------
+// The fp16 activation memo: the same key rules as the integer one, over scratch_A16 and the
+// unfolded row scales.
+static void test_fp16_act_memo(void) {
+    printf("-- fp16 activation memo\n");
+    const int64_t M = 65, K = 1024;
+    const int Mp = rocket_pad_m((int)M);
+    ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * gctx = ggml_init(ip);
+    ggml_tensor * x = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, M);
+    ggml_tensor * y = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, M);
+    std::vector<float> xa = rk_test_rows(M, K, 0), ya = rk_test_rows(M, K, 0);
+    x->data = xa.data(); y->data = ya.data();
+
+    auto reference = [&](const std::vector<float> & a, std::vector<ggml_fp16_t> & A, std::vector<float> & sc) {
+        A.assign((size_t)Mp * K, 0); sc.assign((size_t)M, 0.0f);
+        rocket_pack_activations(a.data(), A.data(), M, K, sc.data());
+    };
+    std::vector<ggml_fp16_t> rx, ry; std::vector<float> rxs, rys;
+    reference(xa, rx, rxs); reference(ya, ry, rys);
+
+    ggml_backend_rocket_context c;
+    c.graph_epoch = 1;
+    std::vector<float> sc((size_t)M);
+    auto is = [&](const ggml_fp16_t * A, const std::vector<ggml_fp16_t> & r, const std::vector<float> & rs) {
+        return memcmp(A, r.data(), r.size() * sizeof(ggml_fp16_t)) == 0
+            && memcmp(sc.data(), rs.data(), rs.size() * sizeof(float)) == 0;
+    };
+    const ggml_fp16_t * A = rk_fp16_act(&c, x, M, Mp, K, sc.data());
+    CHECK(is(A, rx, rxs), "a fresh conversion is the plain one, pad rows zero");
+
+    // The caller folds a weight's pre-scale into its scales, which must not reach the next caller.
+    for (float & v : sc) v *= 4.0f;
+    c.scratch_A16[0] ^= 0x55;           // seen only if the second call is served from the memo
+    const ggml_fp16_t * A2 = rk_fp16_act(&c, x, M, Mp, K, sc.data());
+    CHECK(A2 == A && (A2[0] ^ 0x55) == rx[0] && memcmp(sc.data(), rxs.data(), rxs.size() * sizeof(float)) == 0,
+          "the same src1 in the same call is served from the memo, its scales unfolded");
+
+    auto reconverted = [&](const ggml_tensor * t, int64_t m, const std::vector<ggml_fp16_t> & r,
+                           const std::vector<float> & rs) {
+        c.scratch_A16[0] ^= 0x55;
+        const ggml_fp16_t * Aq = rk_fp16_act(&c, t, m, rocket_pad_m((int)m), K, sc.data());
+        return memcmp(Aq, r.data(), (size_t)m * K * sizeof(ggml_fp16_t)) == 0
+            && memcmp(sc.data(), rs.data(), (size_t)m * sizeof(float)) == 0;
+    };
+    c.scratch_A16[0] ^= 0x55;
+    CHECK(reconverted(y, M, ry, rys), "another src1 tensor converts afresh");
+    CHECK(reconverted(y, M - 1, ry, rys), "the same src1 at another M converts afresh");
+    CHECK(reconverted(x, M, rx, rxs), "the first src1 again converts afresh");
+    c.graph_epoch++;
+    CHECK(reconverted(x, M, rx, rxs), "the next graph_compute call converts afresh");
+    std::vector<float> xb = xa;
+    x->data = xb.data();
+    CHECK(reconverted(x, M, rx, rxs), "the same tensor at another data pointer converts afresh");
+    x->data = xa.data();
+    rk_fp16_act(&c, x, M, Mp, K, sc.data());
+    A = rk_fp16_act_slice(&c, ya.data(), M, Mp, K, sc.data());
+    CHECK(is(A, ry, rys), "a batched slice is the plain conversion");
+    CHECK(reconverted(x, M, rx, rxs), "and it empties the memo");
+    ggml_free(gctx);
+}
+
+// ---------------------------------------------------------------------------
+// Which weights fuse, and with which. The residency readers cache the environment for the life
+// of the process, so each setting has its own child.
+static int test_fuse_rules_child(bool quant_resident, bool f16_resident) {
+    for (const char * n : { "ROCKET_F16_RESIDENT", "ROCKET_QUANT_RESIDENT", "ROCKET_NO_PREPACK" }) unsetenv(n);
+    if (quant_resident) setenv("ROCKET_QUANT_RESIDENT", "1", 1);
+    if (f16_resident)   setenv("ROCKET_F16_RESIDENT", "1", 1);
+    ggml_init_params ip = { 32 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * g = ggml_init(ip);
+    const int64_t M = 64, N = 1024;
+    auto op = [&](ggml_type t, int64_t K) {
+        ggml_tensor * w = ggml_new_tensor_2d(g, t, K, N);
+        return ggml_mul_mat(g, w, ggml_new_tensor_2d(g, GGML_TYPE_F32, K, M));
+    };
+    ggml_tensor * f16_big = op(GGML_TYPE_F16, 4096), * f16_small = op(GGML_TYPE_F16, 1024);
+    ggml_tensor * q4 = op(GGML_TYPE_Q4_K, 4096), * q8 = op(GGML_TYPE_Q8_0, 4096), * f32 = op(GGML_TYPE_F32, 4096);
+    ggml_tensor * q4_bf16 = op(GGML_TYPE_Q4_K, 4096);
+    q4_bf16->op_params[0] = RK_PREC_BF16;       // an accumulator that takes the pre-scale
+    CHECK(rocket_node_fusable(f16_big) && rocket_node_fusable(f16_small), "F16 weights fuse at any K");
+    CHECK(rocket_node_fusable(q4) == quant_resident, "a quantized weight fuses only on the resident route");
+    CHECK(!rocket_node_fusable(q4_bf16), "a quantized weight under the pre-scale never fuses");
+    CHECK(!rocket_node_fusable(f32), "an F32 weight never fuses");
+    CHECK(rocket_nodes_fuse_together(q4, q8), "two quantized types share a group");
+    CHECK(rocket_nodes_fuse_together(q4, f16_big) == (quant_resident == f16_resident),
+          "a group holds one route");
+    CHECK(rocket_weight_route_resident(f16_small->src[0]), "an F16 weight at K 1024 is resident");
+    CHECK(rocket_weight_route_resident(f16_big->src[0]) == f16_resident,
+          "an F16 weight at K 4096 is resident only under ROCKET_F16_RESIDENT");
+    ggml_free(g);
+    return g_fails;
+}
+static void test_fuse_rules(void) {
+    printf("-- matmul fusion: which weights fuse, and with which\n");
+    for (int i = 0; i < 4; i++) {
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) { const int f = test_fuse_rules_child(i & 1, i & 2); fflush(stdout); _exit(f ? 1 : 0); }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { printf("  [FAIL] the fuse-rules child failed\n"); g_fails++; }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The circuit breaker: transient failures cost a retry, persistent ones are bypassed.
 static void test_breaker(void) {
     printf("-- device-route circuit breaker\n");
@@ -1622,6 +1718,8 @@ int main(void) {
     test_description();
     test_moe_scratch();
     test_act_memo();
+    test_fp16_act_memo();
+    test_fuse_rules();
     test_breaker();
     test_resident_decline_first();
     test_resident_floor();

@@ -314,11 +314,12 @@ static inline void rk_breaker_note(rk_breaker & b, int rc, const char * route) {
                 route, b.fails, rc, b.skip);
 }
 
-// An integer route's last converted activation: its codes and scales, and the key they are
-// valid for. rk_int_act (RK3588 int8 and int4) and rk76_act (RK3576) fill and read it;
-// src == nullptr means empty. The routes are separate opt-ins, and `form` keeps their keys
-// apart all the same.
-enum rk_act_form { RK_ACT_INT8, RK_ACT_INT4, RK_ACT_RK3576_TENSOR, RK_ACT_RK3576_ROW };
+// A route's last converted activation: its codes and scales, and the key they are valid for.
+// rk_int_act (RK3588 int8 and int4) and rk76_act (RK3576) fill and read act_memo; rk_fp16_act
+// fills and reads a16_memo, whose converted rows are scratch_A16 rather than `q`.
+// src == nullptr means empty. The integer routes are separate opt-ins, and `form` keeps their
+// keys apart all the same.
+enum rk_act_form { RK_ACT_INT8, RK_ACT_INT4, RK_ACT_RK3576_TENSOR, RK_ACT_RK3576_ROW, RK_ACT_FP16 };
 struct rk_act_memo {
     const ggml_tensor * src   = nullptr;   // the activation tensor the codes were made from
     const void *        data  = nullptr;   // its data pointer then
@@ -388,7 +389,9 @@ struct ggml_backend_rocket_context {
     // The fp16 dense family -- prepacked, streaming, streaming-fused, resident-fused:
     std::vector<ggml_fp16_t> scratch_B16;    // [N,K] transient weight dequant (streaming)
     std::vector<ggml_fp16_t> scratch_C16;    // [Mp, N or sum N] fp16 output
-    std::vector<ggml_fp16_t> scratch_A16;    // [Mp,K] packed activation; PAD ROWS must be cleared
+    std::vector<ggml_fp16_t> scratch_A16;    // [Mp,K] packed activation; PAD ROWS must be cleared.
+                                             // Written only through rk_fp16_act, whose memo names
+                                             // the activation it holds (a16_memo)
     std::vector<float>       scratch_scales; // [M] per-row activation scale
     // The integer family -- one-shot and resident int8, one-shot and resident int4, RK3576.
     // Their codes and scales are act_memo's, below:
@@ -401,7 +404,9 @@ struct ggml_backend_rocket_context {
     // An integer route's activation, held for the rest of one graph_compute call so the
     // projections that share an input convert it once (rk_int_act, rk76_act). graph_epoch counts
     // the calls; graph_compute bumps it on entry, which retires the memo of the previous one.
+    // a16_memo is the fp16 family's: its key, and the rows' unfolded scales in `s`.
     rk_act_memo act_memo;
+    rk_act_memo a16_memo;
     uint64_t    graph_epoch = 0;
     // Keyed on the STABLE logical weight name, NOT src0->data. ggml-backend-sched
     // copies our weights into a small POOLED buffer (the model's mmapped weights
@@ -1279,7 +1284,7 @@ static bool rocket_flash_attn_no_ctx(void) {
 }
 
 // The backend-side host kernels below
-// (rocket_pack_activations f32->fp16, rocket_unpack_output(_seg) fp16->f32*scale, and the
+// (rocket_pack_activations f32->fp16, rocket_unpack_output fp16->f32*scale, and the
 // streaming weight_dequant bf16/quant->fp16) are NOT covered by the driver's
 // ROCKET_MM_PROFILE (which times only the driver: packA/packB/wait/read). This sizes those
 // host costs separately. The weight_dequant bucket matters most: the per-microbatch
@@ -1312,7 +1317,7 @@ static double rocket_now_ms(void) {
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
 }
 static struct { double pack_ms, unpack_ms, dequant_ms, pack_elems, unpack_elems, dequant_elems;
-                long pack_calls, unpack_calls, dequant_calls; } g_convprof;
+                long pack_calls, unpack_calls, dequant_calls, pack_reused; } g_convprof;
 static int g_convprof_armed = 0;
 // The profiler dumps below (this one, i8prof, moeprof, moecos) go out on the rocket_log
 // channel, NOT GGML_LOG_*. They are measurement lines, and the tool they have to survive is
@@ -1322,10 +1327,10 @@ static int g_convprof_armed = 0;
 // "nothing to report".
 static void rocket_convprof_dump(void) {
     ROCKET_LOGI(
-        "ROCKET convert total(ms): pack_act=%.0f (%ld calls, %.0fM elems) "
+        "ROCKET convert total(ms): pack_act=%.0f (%ld calls, %ld reused, %.0fM elems) "
         "weight_dequant=%.0f (%ld calls, %.0fM elems) "
         "unpack_out=%.0f (%ld calls, %.0fM elems)\n",
-        g_convprof.pack_ms,    g_convprof.pack_calls,    g_convprof.pack_elems    / 1e6,
+        g_convprof.pack_ms,    g_convprof.pack_calls,    g_convprof.pack_reused, g_convprof.pack_elems / 1e6,
         g_convprof.dequant_ms, g_convprof.dequant_calls, g_convprof.dequant_elems / 1e6,
         g_convprof.unpack_ms,  g_convprof.unpack_calls,  g_convprof.unpack_elems  / 1e6);
 }
@@ -1682,9 +1687,9 @@ static ggml_fp16_t * rocket_pack_activations_scratch(std::vector<ggml_fp16_t> & 
 }
 
 // Inverse of the per-row scale, one row: fp16 -> F32 multiplied back by the row's scale.
-// Every unpack in this file is this loop -- the whole-tile one, the fused matmul's column
-// slice, and the MoE handler's scatter into permuted destination rows. They differ only in
-// how they compute `src` and `dst` per row, so the kernel is written once.
+// Every unpack in this file is this loop -- the per-call mt path's whole tile and the MoE
+// handler's scatter into permuted destination rows. The other fp16 routes have the driver write
+// the scaled f32 itself (rocket_f32_dst), by the same expression.
 static inline void rk_unpack_row(const ggml_fp16_t * src, float * dst, int64_t N, float s) {
     int64_t n = 0;
 #ifdef ROCKET_NEON_FP16
@@ -1706,21 +1711,6 @@ static void rocket_unpack_output(const ggml_fp16_t * src, float * dst,
             rk_unpack_row(src + m * N, dst + m * N, N, scales[m]);
     });
     if (prof) rocket_convprof_add(rocket_now_ms() - t0, (double)M * N, true);
-}
-
-// The column slice [col0, col0+Ni) of a wider [M, src_stride] fp16 buffer (a fused matmul's
-// combined-N output) into a contiguous [M, Ni] destination. The per-row scale is shared
-// across the fused group (same activation A), so scales[] indexes the same rows.
-static void rocket_unpack_output_seg(const ggml_fp16_t * src, int64_t src_stride,
-                                     int64_t col0, float * dst,
-                                     int64_t M, int64_t Ni, const float * scales) {
-    const bool prof = rocket_convprof_on();
-    const double t0 = prof ? rocket_now_ms() : 0.0;
-    rk_rows_fanout(rk_rows_chunks(M), M, [&](int, int64_t m0, int64_t m1) {
-        for (int64_t m = m0; m < m1; m++)
-            rk_unpack_row(src + m * src_stride + col0, dst + m * Ni, Ni, scales[m]);
-    });
-    if (prof) rocket_convprof_add(rocket_now_ms() - t0, (double)M * Ni, true);
 }
 
 // Integer convert profiler: split the int8 AND int4 paths' CPU-side cost into
@@ -2401,8 +2391,8 @@ static bool   rk_moe_preflight_dense_admits(size_t bytes);
 static void   rk_moe_preflight_dense_charge(size_t bytes);
 static void   rk_moe_preflight_dense_release(size_t bytes);
 
-// ROCKET_NO_ACT_REUSE=1 converts the int8 route's activation on every call (rk_int8_act), the
-// A/B baseline for the memo. Read once.
+// ROCKET_NO_ACT_REUSE=1 converts the activation on every call (rk_int_act, rk_fp16_act, rk76_act),
+// the A/B baseline for the memo. Read once.
 static bool rocket_act_reuse_on(void) {
     static const int v = rocket_knob_int("ROCKET_NO_ACT_REUSE", 0);
     return v == 0;
@@ -2411,10 +2401,12 @@ static bool rocket_act_reuse_on(void) {
 // Is the activation `want` names the one the memo holds? Serves it if so. On a miss the memo is
 // emptied and re-keyed to `want`, its src still null: the caller converts into mm.q / mm.s and
 // sets mm.src = want.src once the conversion succeeded, so a refused fill leaves nothing behind.
-static bool rk_act_memo_lookup(ggml_backend_rocket_context * ctx, const rk_act_memo & want) {
-    rk_act_memo & mm = ctx->act_memo;
+static bool rk_act_memo_lookup(rk_act_memo & mm, const rk_act_memo & want) {
     if (rocket_act_reuse_on() && mm.holds(want)) {
-        if (rocket_convprof_on()) { rocket_i8prof_arm(); g_i8prof.act_reused++; }
+        if (rocket_convprof_on()) {
+            if (want.form == RK_ACT_FP16) g_convprof.pack_reused++;
+            else { rocket_i8prof_arm(); g_i8prof.act_reused++; }
+        }
         return true;
     }
     mm.src = nullptr;    mm.data = want.data; mm.epoch = want.epoch; mm.form  = want.form;
@@ -2428,6 +2420,34 @@ static rk_act_memo rk_act_key(ggml_backend_rocket_context * ctx, const ggml_tens
     k.src = src1; k.data = src1->data; k.epoch = ctx->graph_epoch; k.form = form;
     k.M = M; k.Mp = Mp; k.K = K;
     return k;
+}
+
+// src1's fp16 activation: A[M,K] f32 -> per-row-scaled fp16 [Mp,K] in scratch_A16, pad rows
+// zero, and the M row scales in `scales`, which the caller may fold a weight's pre-scale into.
+// One graph_compute call's projections that read one activation and are not fused -- Q/K/V and
+// gate/up with a streamed quantized weight -- convert it once. Why the rows cannot be stale is
+// rk_int_act's argument below; scratch_A16 has no other writer, so the memo's key always names
+// what it holds.
+static ggml_fp16_t * rk_fp16_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
+                                 int64_t M, int Mp, int64_t K, float * scales) {
+    rk_act_memo & mm = ctx->a16_memo;
+    const rk_act_memo want = rk_act_key(ctx, src1, RK_ACT_FP16, M, Mp, K);
+    if (rk_act_memo_lookup(mm, want)) {
+        memcpy(scales, mm.s.data(), (size_t)M * sizeof(float));
+        return ctx->scratch_A16.data();
+    }
+    ggml_fp16_t * A16 = rocket_pack_activations_scratch(ctx->scratch_A16,
+                            (const float *)src1->data, M, Mp, K, scales);
+    memcpy(rk_scratch(mm.s, (size_t)M), scales, (size_t)M * sizeof(float));
+    mm.src = src1;
+    return A16;
+}
+// One slice of a batched src1 (ne[2] or ne[3] > 1): the same conversion, held by no key, so it
+// empties the memo.
+static ggml_fp16_t * rk_fp16_act_slice(ggml_backend_rocket_context * ctx, const float * A_src,
+                                       int64_t M, int64_t Mp, int64_t K, float * scales) {
+    ctx->a16_memo.src = nullptr;
+    return rocket_pack_activations_scratch(ctx->scratch_A16, A_src, M, Mp, K, scales);
 }
 
 // An RK3588 integer route's activation, for its one-shot and its resident handler alike:
@@ -2451,7 +2471,7 @@ static int rk_int_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src
     rk_act_memo & mm = ctx->act_memo;
     rk_act_memo want = rk_act_key(ctx, src1, form, M, Mp, K);
     want.had = had; want.group = group;
-    if (!rk_act_memo_lookup(ctx, want)) {
+    if (!rk_act_memo_lookup(mm, want)) {
         const int64_t nG = group > 0 ? K / group : 1;
         int8_t * q = rk_scratch(mm.q, (size_t)Mp * K);
         float  * s = rk_scratch(mm.s, (size_t)Mp * nG);
@@ -2925,7 +2945,7 @@ static int rk76_act(ggml_backend_rocket_context * ctx, const ggml_tensor * src1,
     rk_act_memo want = rk_act_key(ctx, src1, per_row ? RK_ACT_RK3576_ROW : RK_ACT_RK3576_TENSOR,
                                   M, (int)M, Kc);
     want.K0 = K0; want.had = true;
-    if (!rk_act_memo_lookup(ctx, want)) {
+    if (!rk_act_memo_lookup(mm, want)) {
         if (rk76_quant_act((const float *)src1->data + K0, rk_scratch(mm.q, (size_t)M * Kc), M, Kc,
                            rk_scratch(mm.s, (size_t)M), rot, Ktot, per_row) < 0) return -1;
         mm.src = src1;
@@ -3770,6 +3790,39 @@ static int rk_fp16_gemm(ggml_backend_rocket_context * ctx, int Mp, int K, int N,
                 ctx->n_threads);
         rk_breaker_note(ctx->brk_mt, rc, "fp16 per-call");
     }
+    return rc;
+}
+
+// rk_fp16_gemm with C as fp32 in dst [M,N], row m scaled by scales[m]. The streaming context
+// writes dst itself; the per-call mt path goes through fp16 scratch.
+static int rk_fp16_gemm_f32(ggml_backend_rocket_context * ctx, int Mp, int K, int N,
+                            const ggml_fp16_t * A16, const ggml_fp16_t * Bp, float * dst,
+                            int64_t M, const float * scales, bool * tried_mt) {
+    static const int no_stream = rocket_knob_int("ROCKET_NO_STREAM", 0);
+    *tried_mt = false;
+    if (!no_stream && !ctx->stream_failed && rk_breaker_allow(ctx->brk_stream)) {
+        if (!ctx->stream) {
+            ctx->stream = rocket_stream_create(ctx->n_threads);
+            if (!ctx->stream) ctx->stream_failed = true;
+        }
+        if (ctx->stream) {
+            const _Float16 * Bs[1] = { reinterpret_cast<const _Float16 *>(Bp) };
+            const rocket_f32_dst out = { dst, N, (size_t)N };
+            const int rc = rocket_matmul_fp16_stream_f32(ctx->stream, Mp, K, Bs, &N, 1,
+                    reinterpret_cast<const _Float16 *>(A16), &out, 1, (int)M, scales);
+            rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
+            if (rc == 0) return 0;
+        }
+    }
+    if (!rk_breaker_allow(ctx->brk_mt)) return -1;
+    *tried_mt = true;
+    ggml_fp16_t * C16 = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
+    const int rc = rocket_matmul_fp16_mt(Mp, K, N,
+            reinterpret_cast<const _Float16 *>(A16),
+            reinterpret_cast<const _Float16 *>(Bp),
+            reinterpret_cast<_Float16 *>(C16), ctx->n_threads);
+    rk_breaker_note(ctx->brk_mt, rc, "fp16 mt");
+    if (rc == 0) rocket_unpack_output(C16, dst, M, N, scales);
     return rc;
 }
 
@@ -4934,13 +4987,14 @@ static int ggml_backend_rocket_mul_mat_prepacked(
 
     // Reused context scratch (see rk_scratch); A16's pad rows are cleared by the packer.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);
-    ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
-    ggml_fp16_t * A16    = rocket_pack_activations_scratch(ctx->scratch_A16,
-                               (const float *)src1->data, M, Mp, K, scales);
+    ggml_fp16_t * A16    = rk_fp16_act(ctx, src1, M, Mp, K, scales);
+    rk_fold_pow2(scales, M, w_pow2);
 
-    int rc = rocket_matmul_fp16_prepacked(ctx->dev, Mp, K, N,
-                reinterpret_cast<const _Float16 *>(A16),
-                reinterpret_cast<_Float16 *>(C16), w);
+    // The driver writes dst itself, each element unscaled as it is read out of the NPU's cube. A
+    // failed call can leave dst partly written; every route the caller falls back to rewrites it.
+    const rocket_f32_dst out = { (float *)dst->data, N, (size_t)N };
+    int rc = rocket_matmul_fp16_prepacked_f32(ctx->dev, Mp, K, N,
+                reinterpret_cast<const _Float16 *>(A16), &out, 1, (int)M, scales, w);
     rk_breaker_note(ctx->brk_f16res, rc, "fp16 resident");
 
     if (rc != 0) {
@@ -4968,7 +5022,10 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // a quantized resident weight (ROCKET_QUANT_RESIDENT) has no fp16 src0->data to
     // re-pack from (the dequant buffer was freed after the resident pack).
     if (getenv("ROCKET_AB") && !ggml_is_quantized(src0->type) && w_pow2 == 0) {
-        std::vector<ggml_fp16_t> Cmt((size_t)Mp * N);
+        std::vector<ggml_fp16_t> Cmt((size_t)Mp * N), Cpp((size_t)Mp * N);
+        ggml_fp16_t * C16 = Cpp.data();
+        rocket_matmul_fp16_prepacked(ctx->dev, Mp, K, N, reinterpret_cast<const _Float16 *>(A16),
+                                     reinterpret_cast<_Float16 *>(C16), w);
         rocket_matmul_fp16_mt(Mp, (int)K, (int)N,
             reinterpret_cast<const _Float16 *>(A16),
             reinterpret_cast<const _Float16 *>(src0->data),
@@ -5014,9 +5071,6 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         }
     }
 #endif // ROCKET_DIAGNOSTICS
-
-    rk_fold_pow2(scales, M, w_pow2);
-    rocket_unpack_output(C16, (float *)dst->data, M, N, scales);
     return 0;
 }
 
@@ -5224,9 +5278,8 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
 
     const int64_t Mp = rocket_pad_m((int)M);   // pad rows to a multiple of 4
     // All reused context scratch (see rk_scratch). A16's pad rows are cleared per call by
-    // rocket_pack_activations_scratch; C16 and B16 are fully written before they are read.
+    // rk_fp16_act; C16 and B16 are fully written before they are read.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);   // per-row activation scale
-    ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * N);
     // An op declaring an accumulator below F16 takes every weight through the power-of-two
     // pre-scale, F16 included (see rocket_weight_to_fp16_pow2), so it never reads one zero-copy.
     const bool prescale = rocket_op_prescale(dst);
@@ -5243,8 +5296,9 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
             char       * C_dst = (char *)dst->data + i3 * nb3 + i2 * nb2;
 
             // A (input, F32) -> per-row scaled fp16 [Mp,K] (pad rows M..Mp-1 cleared)
-            ggml_fp16_t * A16 = rocket_pack_activations_scratch(ctx->scratch_A16,
-                                    (const float *)A_src, M, Mp, K, scales);
+            ggml_fp16_t * A16 = (ne12 == 1 && ne13 == 1)
+                ? rk_fp16_act(ctx, src1, M, (int)Mp, K, scales)
+                : rk_fp16_act_slice(ctx, (const float *)A_src, M, Mp, K, scales);
 
             // B (weights) -> fp16 [N,K]. F16 is zero-copy; F32 / BF16 / quantized
             // (Q8_0 / Q4_K / ...) are dequantized transiently into B16 -- the
@@ -5321,8 +5375,13 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                 }
             }
 
+            // dst[M,N] f32, undoing the per-row activation scale and the weight's pre-scale as
+            // the result is read back. `scales` is rewritten by the next slice's pack, so the
+            // fold is per slice.
+            rk_fold_pow2(scales, M, w_pow2);
             bool tried_mt = false;
-            const int rc = rk_fp16_gemm(ctx, (int)Mp, (int)K, (int)N, A16, Bp, C16, &tried_mt);
+            const int rc = rk_fp16_gemm_f32(ctx, (int)Mp, (int)K, (int)N, A16, Bp, (float *)C_dst,
+                                            M, scales, &tried_mt);
             if (rc != 0) {
                 // Don't abort the process: degrade this slice to a correct CPU
                 // matmul so llama.cpp/whisper.cpp keep running. Computed
@@ -5337,11 +5396,6 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
                                         src0->type, (float *)C_dst, M, N, K);
                 continue;
             }
-
-            // C fp16 [M,N] -> dst F32, undoing the per-row activation scale and the weight's
-            // pre-scale. `scales` is rewritten by the next slice's pack, so the fold is per slice.
-            rk_fold_pow2(scales, M, w_pow2);
-            rocket_unpack_output(C16, (float *)C_dst, M, N, scales);
         }
     }
     rocket_mul_mat_post(ctx, dst, "mt");
@@ -5362,10 +5416,11 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
 // activation as a constant split input, so we just bucket the split's MUL_MATs by
 // src[1] and write each member's own dst -- no consumer rewiring, no hazards.
 //
-// Runs in the streaming regime only (K > 2048, see the fusable predicate below): streaming-
-// fused by default, or with ROCKET_F16_RESIDENT resident-fused under a composite per-group
-// cache key (ggml_backend_rocket_mul_mat_group_resident). The default K<=2048 prepacked
-// weights (whisper's encoder) are not fused. ROCKET_NO_FUSE=1 disables for clean A/B.
+// A group follows its members' route. Streamed F16 weights (K > 2048 by default) are
+// streaming-fused. Weights whose route is resident -- F16 at K <= 2048, F16 at any K under
+// ROCKET_F16_RESIDENT, quantized under ROCKET_QUANT_RESIDENT -- are resident-fused under a
+// composite per-group cache key (ggml_backend_rocket_mul_mat_group_resident). Streamed quantized
+// weights are not fused (see rocket_node_fusable). ROCKET_NO_FUSE=1 disables for clean A/B.
 // ---------------------------------------------------------------------------
 static bool rocket_fuse_on(void) {
     static const int v = [] {
@@ -5391,24 +5446,33 @@ static bool rocket_fuse_on(void) {
     return v > 0;
 }
 
-// A MUL_MAT we can fold into the combined stream matmul: a static F16 2D-weight
-// GEMM we already offload, in the streaming regime (K>2048, so it isn't on the
-// prepacked path). Mirrors the supports_op check; the shared-src1 grouping below
-// pairs these up. F32 weights are excluded (the fused driver entry takes _Float16).
+// Does this weight take the resident fp16 route, so that its group fuses into one resident
+// combined-N weight? A quantized weight does under ROCKET_QUANT_RESIDENT, an F16 one at K <= 2048
+// or under ROCKET_F16_RESIDENT. The knobs are the per-node dispatch's own (see
+// ggml_backend_rocket_mul_mat).
+static bool rocket_weight_route_resident(const ggml_tensor * w) {
+    static const int no_prepack = rocket_knob_int("ROCKET_NO_PREPACK", 0);
+    if (ggml_is_quantized(w->type)) return rocket_quant_resident_on();
+    return w->type == GGML_TYPE_F16 && (rocket_f16_resident_on() || (!no_prepack && w->ne[0] <= 2048));
+}
+
+// A MUL_MAT we can fold into one combined-N matmul: a static 2D-weight GEMM we already offload,
+// F16, or quantized on the resident route. Mirrors the supports_op check; the shared-src1
+// grouping below pairs these up. F32 weights are excluded (the fused driver entries take
+// _Float16), and so is an op that needs the weight pre-scale, which no fused path applies.
 //
-// Quantized weights are deliberately NOT fused: a quant-aware fused path (per-member
-// dequant into fp16 scratch, shared activation pack) is a consistent ~2.8% net LOSS on
-// quant pp2048 [HW sweep 2026-06-30, Qwen3.5-9B-Q4_K/Q8_0, interleaved clock-fair].
-// Quant prefill is dequant-bound, so fusion's only savings (one shared packA + one fewer
-// submit per group) are negligible next to dequanting each member's weight -- which
-// fusion does not reduce -- while the combined-N path adds host scratch overhead.
+// A streamed quantized weight is NOT fused: a quant-aware streaming-fused path (per-member
+// dequant into fp16 scratch, shared activation pack) was a consistent ~2.8% net LOSS on
+// quant pp2048 [HW sweep 2026-06-30, Qwen3.5-9B-Q4_K/Q8_0, interleaved clock-fair, before the
+// dequant's NEON conversion]. Its members share the activation's conversion through rk_fp16_act.
 static bool rocket_node_fusable(const ggml_tensor * op) {
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor * a = op->src[0];   // weights
     const ggml_tensor * b = op->src[1];   // input (the shared activation)
     const int64_t K = a->ne[0], N = a->ne[1], M = b->ne[1];
     return a->op == GGML_OP_NONE
-        && a->type == GGML_TYPE_F16
+        && (a->type == GGML_TYPE_F16
+            || (ggml_is_quantized(a->type) && rocket_quant_resident_on() && !rocket_op_prescale(op)))
         && b->type == GGML_TYPE_F32
         && op->type == GGML_TYPE_F32
         && ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op)
@@ -5416,8 +5480,12 @@ static bool rocket_node_fusable(const ggml_tensor * op) {
         && a->ne[2] == 1 && a->ne[3] == 1
         && b->ne[2] == 1 && b->ne[3] == 1
         && (K % 32 == 0) && (N % 16 == 0)
-        && K >= 64 && N >= 64 && M >= rocket_min_m()
-        && K > 2048;                       // streaming regime (not prepacked)
+        && K >= 64 && N >= 64 && M >= rocket_min_m();
+}
+// May these two fusable ops, which read one src1, be one group? Their weights must take the same
+// route: a group falls back as a unit, and only a streamed F16 weight has a streaming-fused path.
+static bool rocket_nodes_fuse_together(const ggml_tensor * x, const ggml_tensor * y) {
+    return rocket_weight_route_resident(x->src[0]) == rocket_weight_route_resident(y->src[0]);
 }
 
 // Resident-fused sibling (defined after this function); tried first when ROCKET_F16_RESIDENT
@@ -5427,7 +5495,7 @@ static int ggml_backend_rocket_mul_mat_group_resident(ggml_backend_rocket_contex
 
 // Run a group (>=2) of static-F16 MUL_MATs that share src1 as one fused matmul.
 // Returns 0 on success (every member's dst written); <0 to tell the caller to run
-// the members individually (NOTHING written, so fallback is clean). Members all
+// the members individually, which rewrites every dst. Members all
 // share src1 => identical M and K; only N (src0->ne[1]) differs, which is exactly
 // what we concatenate.
 static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
@@ -5440,11 +5508,15 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
     if (ctx->bf16_mode < 0) ctx->bf16_mode = rocket_knob_int("ROCKET_BF16", 0);
     if (ctx->bf16_mode) return -1;
 
-    // Resident-fused: with ROCKET_F16_RESIDENT on, pack the group into one resident
-    // combined-N weight (pack-once, reused across micro-batches/prefills). On decline (small
-    // one-shot M, over budget, IOVA/floor full) fall through to the streaming-fused path below.
-    if (rocket_f16_resident_on()) {
+    // Resident-fused: pack the group into one resident combined-N weight (pack-once, reused
+    // across micro-batches/prefills). On decline (small one-shot M, over budget, IOVA/floor
+    // full) a group of F16 weights at K > 2048 falls through to the streaming-fused path below.
+    // One with a quantized member, or at K <= 2048, runs its members one by one, as they ran
+    // before they were a group.
+    if (rocket_weight_route_resident(nodes[0]->src[0])) {
         if (ggml_backend_rocket_mul_mat_group_resident(ctx, nodes, ng) == 0) return 0;
+        for (int i = 0; i < ng; i++)
+            if (nodes[i]->src[0]->type != GGML_TYPE_F16 || nodes[i]->src[0]->ne[0] <= 2048) return -1;
     }
 
     // The streaming context drives the fused matmul; create it lazily (mirrors the
@@ -5463,36 +5535,26 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
     // Pack the shared activation ONCE (per-row scaled fp16; pad rows cleared). Reused
     // context scratch -- the group's buffers are the largest this backend touches.
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);
-    ggml_fp16_t * A16    = rocket_pack_activations_scratch(ctx->scratch_A16,
-                               (const float *)src1->data, M, Mp, K, scales);
+    ggml_fp16_t * A16    = rk_fp16_act(ctx, src1, M, Mp, K, scales);
 
     // Lay out the group's weights along the combined N.
     const _Float16 * Bs[ROCKET_MAX_FUSE];
     int              Ns[ROCKET_MAX_FUSE];
-    int64_t          Ntot = 0;
     for (int i = 0; i < ng; i++) {
         const ggml_tensor * w = nodes[i]->src[0];
         Bs[i] = reinterpret_cast<const _Float16 *>(w->data);
         Ns[i] = (int)w->ne[1];
-        Ntot += w->ne[1];
     }
 
-    ggml_fp16_t * C16 = rk_scratch(ctx->scratch_C16, (size_t)Mp * Ntot);
-    int rc = rocket_matmul_fp16_stream_fused(ctx->stream, Mp, (int)K, Bs, Ns, ng,
-                reinterpret_cast<const _Float16 *>(A16),
-                reinterpret_cast<_Float16 *>(C16));
-    rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
-    if (rc != 0) return rc;                            // nothing written -> caller falls back
-
-    // Split the combined [M, Ntot] output into each member's own dst (per-row
+    // The driver splits the combined [M, Ntot] output into each member's own dst (per-row
     // unscale), honouring each dst separately so its consumers see what they expect.
-    int64_t col0 = 0;
-    for (int i = 0; i < ng; i++) {
-        rocket_unpack_output_seg(C16, Ntot, col0,
-                                 (float *)nodes[i]->data, M, Ns[i], scales);
-        col0 += Ns[i];
-        rocket_mul_mat_post(ctx, nodes[i], "fused");
-    }
+    rocket_f32_dst outs[ROCKET_MAX_FUSE];
+    for (int i = 0; i < ng; i++) outs[i] = { (float *)nodes[i]->data, Ns[i], (size_t)Ns[i] };
+    int rc = rocket_matmul_fp16_stream_f32(ctx->stream, Mp, (int)K, Bs, Ns, ng,
+                reinterpret_cast<const _Float16 *>(A16), outs, ng, (int)M, scales);
+    rk_breaker_note(ctx->brk_stream, rc, "fp16 stream");
+    if (rc != 0) return rc;   // some dst bytes may be written; the caller recomputes every member
+    for (int i = 0; i < ng; i++) rocket_mul_mat_post(ctx, nodes[i], "fused");
     return 0;
 }
 
@@ -5501,8 +5563,8 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
 // N), cached under a COMPOSITE key (the members' stable names joined by '|'), and reuse it
 // across every micro-batch / prefill. Combines the two independent levers: residency's
 // pack-B-once (eliminates the per-call weight scatter) AND fusion's shared activation pack +
-// single submit over the combined N. Engaged only when ROCKET_F16_RESIDENT is on (the
-// group runner tries it first, then falls back to the streaming-fused path on decline).
+// single submit over the combined N. Engaged for members whose own route is resident
+// (rocket_weight_route_resident); the group runner tries it first.
 //
 // The combined resident weight is BYTE-IDENTICAL to the streaming-fused layout: both scatter
 // the concatenated [Ntot,K] weight into the driver's (N/16,K/32,16,32) tiles through the SAME
@@ -5511,7 +5573,7 @@ static int ggml_backend_rocket_mul_mat_group(ggml_backend_rocket_context * ctx,
 // resident weight bytes equal the sum of the members' bytes, i.e. no extra RAM over
 // residenting them individually.
 //
-// Returns 0 (all members' dst written) or <0 to fall back cleanly (nothing written): small
+// Returns 0 (all members' dst written) or <0 to fall back (which rewrites every dst): small
 // one-shot M (< max_tile), over budget / IOVA full / MemAvailable floor, no stable weight
 // identity, or a driver failure.
 static int ggml_backend_rocket_mul_mat_group_resident(
@@ -5598,15 +5660,25 @@ static int ggml_backend_rocket_mul_mat_group_resident(
             }
         }
         // The driver scatters each member straight into its global-N slice of the resident
-        // weight BO, so there is NO host [Ntot,K] concat buffer -- which at a gate|up group
-        // on an 8B model is a couple of hundred MB of transient allocation per group, on a
-        // board this file works hard to keep off the OOM line. All members are F16 and
-        // contiguous (rocket_node_fusable), which is what lets the pointers be handed over.
+        // weight BO, so an F16 group needs NO host [Ntot,K] concat buffer: its members are
+        // contiguous (rocket_node_fusable), which is what lets the pointers be handed over. A
+        // quantized member is dequantized to fp16 ONCE here, into a buffer that lives until the
+        // pack has copied it, as the per-node path's is.
         const _Float16 * Bs[ROCKET_MAX_FUSE];
         int              Ns[ROCKET_MAX_FUSE];
+        std::vector<ggml_fp16_t> dq[ROCKET_MAX_FUSE];
         for (int i = 0; i < ng; i++) {
-            Bs[i] = reinterpret_cast<const _Float16 *>(nodes[i]->src[0]->data);
-            Ns[i] = (int)nodes[i]->src[0]->ne[1];
+            const ggml_tensor * mw = nodes[i]->src[0];
+            Ns[i] = (int)mw->ne[1];
+            if (ggml_is_quantized(mw->type)) {
+                dq[i].resize((size_t)Ns[i] * K);
+                if (!rocket_weight_to_fp16(mw->data, mw->type, Ns[i], K, dq[i].data())) {
+                    stream_members(); return -1;          // undecodable type -> per-node
+                }
+                Bs[i] = reinterpret_cast<const _Float16 *>(dq[i].data());
+            } else {
+                Bs[i] = reinterpret_cast<const _Float16 *>(mw->data);
+            }
         }
         w = rocket_weights_pack_seg(ctx->dev, Mp, (int)K, (int)Ntot, Bs, Ns, ng);
         if (!w) {                                             // IOVA/alloc full -> stream the rest
@@ -5618,6 +5690,11 @@ static int ggml_backend_rocket_mul_mat_group_resident(
         ctx->wcache[key] = { w, Mp, (int)K, (int)Ntot, est };
         w_guard.dismiss();
         ctx->resident_bytes += est;
+        // The per-node path's prefill-only release of each member's source (rocket_prepack_madvise_on).
+        if (rocket_prepack_madvise_on())
+            for (int i = 0; i < ng; i++)
+                ctx->madvised_bytes += rocket_madvise_dontneed(nodes[i]->src[0]->data,
+                                                              ggml_nbytes(nodes[i]->src[0]));
         // Drop the standalone copies the composite replaces. After the pack, not before it: a
         // pack that fails leaves them serving the per-node path.
         for (const std::string & mk : member_keys) {
@@ -5637,25 +5714,19 @@ static int ggml_backend_rocket_mul_mat_group_resident(
     // One shared activation pack (per-row scaled fp16, pad rows cleared) + one combined
     // compute, out of reused context scratch (see rk_scratch).
     float       * scales = rk_scratch(ctx->scratch_scales, (size_t)M);
-    ggml_fp16_t * C16    = rk_scratch(ctx->scratch_C16, (size_t)Mp * Ntot);
-    ggml_fp16_t * A16    = rocket_pack_activations_scratch(ctx->scratch_A16,
-                               (const float *)src1->data, (int)M, Mp, (int)K, scales);
+    ggml_fp16_t * A16    = rk_fp16_act(ctx, src1, M, Mp, K, scales);
 
-    int rc = rocket_matmul_fp16_prepacked(ctx->dev, Mp, (int)K, (int)Ntot,
-                reinterpret_cast<const _Float16 *>(A16),
-                reinterpret_cast<_Float16 *>(C16), w);
-    rk_breaker_note(ctx->brk_f16res, rc, "fp16 resident");
-    if (rc != 0) return -1;   // rc==-2 (M below resident tiling) or driver fail -> stream-fused
-
-    // Split the combined [M, Ntot] output back into each member's own dst (per-row unscale).
-    int64_t col0 = 0;
+    // The combined [M, Ntot] output, split into each member's own dst (per-row unscale).
+    rocket_f32_dst outs[ROCKET_MAX_FUSE];
     for (int i = 0; i < ng; i++) {
-        const int64_t Ni = nodes[i]->src[0]->ne[1];
-        rocket_unpack_output_seg(C16, Ntot, col0,
-                                 (float *)nodes[i]->data, M, Ni, scales);
-        col0 += Ni;
-        rocket_mul_mat_post(ctx, nodes[i], "fused-resident");
+        const int Ni = (int)nodes[i]->src[0]->ne[1];
+        outs[i] = { (float *)nodes[i]->data, Ni, (size_t)Ni };
     }
+    int rc = rocket_matmul_fp16_prepacked_f32(ctx->dev, Mp, (int)K, (int)Ntot,
+                reinterpret_cast<const _Float16 *>(A16), outs, ng, (int)M, scales, w);
+    rk_breaker_note(ctx->brk_f16res, rc, "fp16 resident");
+    if (rc != 0) return -1;   // rc==-2 (M below resident tiling) or driver fail -> fall back
+    for (int i = 0; i < ng; i++) rocket_mul_mat_post(ctx, nodes[i], "fused-resident");
     return 0;
 }
 
@@ -7750,7 +7821,8 @@ static enum ggml_status ggml_backend_rocket_graph_compute_impl(ggml_backend_t ba
                     for (int j = i + 1; j < n && ng < ROCKET_MAX_FUSE; j++) {
                         ggml_tensor * nj = cgraph->nodes[j];
                         if (!fused_done[j] && nj->op == GGML_OP_MUL_MAT
-                            && nj->src[1] == node->src[1] && rocket_node_fusable(nj)) {
+                            && nj->src[1] == node->src[1] && rocket_node_fusable(nj)
+                            && rocket_nodes_fuse_together(node, nj)) {
                             group[ng] = nj; gidx[ng] = j; ng++;
                         }
                     }
