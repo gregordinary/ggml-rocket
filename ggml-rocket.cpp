@@ -964,23 +964,30 @@ static int rocket_min_m(void) {
 }
 
 // Quantized (GGUF) weights take the per-call dequant->fp16 path unless they are resident
-// (ROCKET_QUANT_RESIDENT), and the dequant is a fixed per-microbatch cost, so they cross
-// later than F16. Measured crossover 142 rows on Qwen3.5-9B Q4_K_M and 137 on Qwen3.6-27B
-// Q4_K_M, streamed, against the CPU at -t 8 with its repack on; at 192 rows the 9B runs 1.24x
-// the CPU, at 256 1.48-1.50x streamed and 4.2x resident [HW sweep 2026-11-21, RK1 at 927.5 MHz,
-// SPLL programmed, llama.cpp b11539, unpinned]. The crossover is the same behind a boot loader
-// that leaves SPLL unprogrammed (~145 rows, 2026-11-02). Default 256: the row count at which a
-// weight first goes resident (max_tile), 1.8x the measured crossover, which leaves room for a
-// smaller model whose dispatch term crosses later (only the 9B and 27B were measured). Tunable via
-// ROCKET_MIN_M_QUANT; never below rocket_min_m(). (Native int4/int8 modes re-quantize F16
-// weights, not ggml_is_quantized ones, so this gate covers the dequant path alone.)
-static int rocket_min_m_quant(void) {
-    static const int m = [] {
-        const int x = rocket_knob_int("ROCKET_MIN_M_QUANT", 256);
-        const int base = rocket_min_m();
-        return x < base ? base : x;
-    }();
-    return m;
+// (ROCKET_QUANT_RESIDENT), and the dequant is a fixed cost a micro-batch, so they cross later
+// than F16. What the floor weighs is this process's two choices for one op, and the CPU's half
+// depends on where the weight lives:
+//
+//   in a host buffer (llama.cpp with its repack off, which the offload needs): the CPU kernel is
+//   the un-repacked one. The offload crosses it at 24-30 rows on every model measured and runs
+//   1.42-1.82x it at 48, the default.
+//   in a CPU_REPACK buffer whose original bytes the host registered: the CPU kernel is the
+//   repacked one. The crossover is 45-81 rows, and at 96, the default, the offload runs
+//   1.13-1.79x it.
+//
+// The models: Qwen3.5-0.8B, Llama-3.2-3B, Phi-4-mini, Ministral-3-8B, Qwen3.5-9B and (repacked
+// only) Qwen3.6-27B Q4_K_M, and Llama-3.2-3B Q8_0; streamed, one micro-batch of M rows, 4 pinned
+// threads, the repacked baseline the faster of 4 pinned and 8 unpinned [HW sweep 2026-11-29, RK1,
+// SPLL programmed, llama.cpp b11539]. What the floor costs a prompt is its last micro-batch: 700
+// tokens of Llama-3.2-3B Q4_K_M (512 rows and a tail of 188) prefill at 77.4 t/s, where the former
+// default of 256 ran the tail on the CPU for 37.3. ROCKET_MIN_M_QUANT sets both floors; neither
+// goes below rocket_min_m(). Native int4/int8 modes re-quantize F16 weights, not ggml_is_quantized
+// ones, so this gate covers the dequant path alone.
+static int rocket_min_m_quant(bool repacked) {
+    static const int set = rocket_knob_int("ROCKET_MIN_M_QUANT", -1);
+    const int x = set >= 0 ? set : repacked ? 96 : 48;
+    const int base = rocket_min_m();
+    return x < base ? base : x;
 }
 
 // MUL_MAT_ID (MoE routed-expert FFN) offload. THREE states, because the route's two
@@ -8109,7 +8116,7 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
                 // it on a higher floor (rocket_min_m_quant). Native int4/int8 modes
                 // re-quantize F16 weights, not ggml_is_quantized ones, so a_quant here is
                 // exactly the dequant path.
-                && M >= (a_quant ? rocket_min_m_quant() : rocket_min_m());
+                && M >= (a_quant ? rocket_min_m_quant(rocket_tensor_needs_source(a)) : rocket_min_m());
         }
         case GGML_OP_MUL_MAT_ID: {
             // MoE routed-expert FFN. The handler (ggml_backend_rocket_mul_mat_id)

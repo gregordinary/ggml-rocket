@@ -1143,7 +1143,7 @@ static void test_repacked_sources(void) {
 
     ggml_init_params op = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * octx = ggml_init(op);
-    ggml_tensor * b  = ggml_new_tensor_2d(octx, GGML_TYPE_F32, K, rocket_min_m_quant());
+    ggml_tensor * b  = ggml_new_tensor_2d(octx, GGML_TYPE_F32, K, rocket_min_m_quant(true));
     ggml_tensor * mm = ggml_mul_mat(octx, w, b);
     const bool fp16_route = !rocket_rk3576_selected();  // the RK3576 route declines quantized weights
 
@@ -1156,6 +1156,12 @@ static void test_repacked_sources(void) {
     CHECK(rocket_tensor_source(w) == orig.data(), "a registered weight reads its registered bytes");
     if (fp16_route) {
         CHECK(ggml_backend_rocket_device_supports_op(nullptr, mm), "a registered weight's MUL_MAT is claimed");
+        // Its CPU half is the repacked kernel, so its floor is the higher one: a row count that a
+        // host-buffer weight offloads at stays on the CPU here.
+        ggml_tensor * b_lo = ggml_new_tensor_2d(octx, GGML_TYPE_F32, K, rocket_min_m_quant(false));
+        CHECK(rocket_min_m_quant(false) < rocket_min_m_quant(true)
+              && !ggml_backend_rocket_device_supports_op(nullptr, ggml_mul_mat(octx, w, b_lo)),
+              "a registered weight at the host-buffer floor's row count is declined");
     }
 
     const std::string k_place = rocket_weight_key(w);
