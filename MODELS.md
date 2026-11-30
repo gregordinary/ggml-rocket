@@ -10,8 +10,14 @@ Conditions line says otherwise, any other figure was measured with the NPU at ~8
 
 A figure dated 2026-11-21 or 2026-11-22 ran with [SPLL](README.md#terms) programmed, on a second
 RK1 at 1028 MHz (the 900 MHz request). It ran on kernel 7.3.3 with `rocket` 1.3.0, llama.cpp
-b11539, the backend of 2026-11-11 and CPU governor `performance`. Every other figure here ran
-behind a boot loader that leaves SPLL unprogrammed.
+b11539, the backend of 2026-11-11 and CPU governor `performance`.
+
+A figure dated 2026-11-29 or 2026-11-30 ran with SPLL programmed, llama.cpp b11539 and CPU governor
+`performance`, on the builds that
+[MEASUREMENTS.md](MEASUREMENTS.md#the-series-of-2026-11-29-and-2026-11-30) lists. It ran 4 threads
+pinned to the A76 cores. Its entry gives the NPU's clock, on the second RK1 or on one at 927.5 MHz,
+both at the 900 MHz request. Every other figure here ran behind a boot loader that leaves SPLL
+unprogrammed.
 
 ## Speech models
 
@@ -43,6 +49,15 @@ is byte-identical to the one with the attention on the CPU, on all three
 **Conditions:** the multilingual F16 models, an RK1 at 927.5 MHz (the 900 MHz request), the
 backend of 2026-11-22, whisper.cpp v1.9.5 with flash attention on [HW sweep 2026-11-22]. Each
 backend on 4 threads pinned to the A76 cores.
+
+A quantized model's encoder dequantizes its weights on every encode. The encode of `small` takes
+18.5 s at `q8_0` and 14.7-14.8 s at `q5_1`, against 14.5 s at F16, on either of two clips. The
+`q8_0` encode is 1.08x as fast as the backend of 2026-11-24's, and the `q5_1` one 1.16-1.18x. At
+the default offload threshold the `q8_0` transcript is byte-identical to the one at
+`ROCKET_MIN_M_QUANT=256`, and the `q5_1` one differs by one word of 1303.
+
+**Conditions:** two LibriSpeech clips of 644 and 659 words, whisper.cpp v1.9.5, the NPU at 927.5
+MHz [HW sweep 2026-11-30].
 
 The decoder's token steps stay on the CPU with either backend. `large-v3-turbo` keeps the
 full 32-layer encoder with a 4-layer decoder, ~6x cheaper per step, so the offloaded encoder is
@@ -107,15 +122,23 @@ Prefill rate in t/s, CPU backend -> NPU, with the speedup:
 | Precision | `pp512` | `pp1024` | `pp2048` |
 |---|---|---|---|
 | F16 | 4.98 -> 25.62 (5.1x) | 4.87 -> 25.31 (5.2x) | 4.72 -> 24.64 (5.2x) |
-| `Q8_0` | 8.44 -> 26.45 (3.1x) | 8.14 -> 26.58 (3.3x) | 7.78 -> 24.75 (3.2x) |
-| `Q4_K_M` | 6.84 -> 26.25 (3.8x) | 6.67 -> 25.38 (3.8x) | 6.42 -> 24.51 (3.8x) |
 
-**Conditions:** the default `-b` and `-ub` [HW sweep 2026-11-01]. The quantized GGUFs run under
-`ROCKET_QUANT_RESIDENT=auto`, against a CPU backend with llama.cpp's weight repack on.
+**Conditions:** the default `-b` and `-ub` [HW sweep 2026-11-01].
 
-The F16 speedup holds at 5.1-5.2x from `pp512` to `pp2048`. Under quantized residency the `Q8_0`
-and `Q4_K_M` GGUFs prefill at about the F16 rate at every length, with 92-95% of their weights
-resident. The rest stream, because the RAM reserve or the NPU's IOVA window stops the admission.
+The F16 speedup holds at 5.1-5.2x from `pp512` to `pp2048`. The quantized GGUFs run on the current
+backend:
+
+| Precision | Configuration | `pp512`, t/s | `pp2048`, t/s | Weights resident |
+|---|---|---:|---:|---:|
+| `Q4_K_M` | Streamed | 25.5 | 25.7 | None |
+| `Q4_K_M` | `ROCKET_QUANT_RESIDENT=auto` | 34.9 | 35.8 | 93-94% |
+| `Q8_0` | Streamed | 26.4 | 26.8 | None |
+| `Q8_0` | `ROCKET_QUANT_RESIDENT=auto` | 32.8 | 33.2 | 72-73% |
+
+**Conditions:** RK1 at 927.5 MHz, the default `-b` and `-ub`, `--repack 0`, one pass
+[HW sweep 2026-11-30]. The 4-thread CPU backend with its repack on runs the `Q4_K_M` at 6.24 t/s at
+`pp512`. The `auto` configurations stop admission with the 12 GiB `Q8_0` file still in memory
+([TUNING.md](TUNING.md#quantized-weights)).
 
 Decode follows the quantization: 1.07 t/s at F16, 1.97 t/s at `Q8_0` and 3.05 t/s at `Q4_K_M`.
 The F16 GGUF is 22 GiB, so this model needs a quantized GGUF for interactive use. A 2048-token
@@ -125,26 +148,29 @@ prompt with a 200-token answer takes:
 |---|---:|---:|---:|
 | F16, CPU | 434 s | 1.07 | 621 s |
 | F16, NPU | 83 s | 1.07 | 270 s |
-| `Q4_K_M`, NPU | 84 s | 3.05 | 149 s |
+| `Q4_K_M`, NPU | 57 s | 3.05 | 123 s |
 
-**Conditions:** the rates above [host-computed]. The time to first token is the prompt over the
-`pp2048` rate, and the total adds 200 tokens at the decode rate.
+**Conditions:** the rates above, and for `Q4_K_M` the `auto` one [host-computed]. The F16 rows are
+at 928 MHz with SPLL unprogrammed, and the `Q4_K_M` row at 927.5 MHz with SPLL programmed. The time
+to first token is the prompt over the `pp2048` rate, and the total adds 200 tokens at the decode
+rate.
 
 A 400-token chat answer takes 374 s at F16 and 131 s at `Q4_K_M`. `Q4_K_M` with the NPU is the
 practical configuration: it decodes at 2.9x the F16 rate. Its 6.86 GB GGUF fits an 8 GB board,
-where it streams its weights. Its prefill there is lower than the table's resident rate
-[expected]: quantized residency measured 1.35-1.75x the streamed default on seven dense models,
-as [TUNING.md](TUNING.md#quantized-weights) gives.
+where it streams its weights. Its prefill there is the streamed rate, 0.72-0.73x the resident one
+[expected].
 
 ### Phi-4 (14B)
 
 Phi-4 has 14.66 B parameters with dense GQA, under llama.cpp's `llama` architecture rather than
-Phi-4-mini's `phi3`. Its F16 GGUF is 29.3 GB and does not fit a 31 GiB board, so it runs
-quantized. At `pp2048`, `Q4_K_M` prefills at 21.9 t/s, 4.0x a CPU backend with llama.cpp's weight
-repack on, which runs at 5.47 t/s [HW sweep 2026-11-01]. Its wikitext perplexity differs from the
-CPU backend's by −0.09% at `Q8_0` and −0.31% at `Q4_K_M`.
+Phi-4-mini's `phi3`. Its F16 GGUF is 29.3 GB and does not fit a 31 GiB board, so it runs quantized.
+`Q4_K_M` prefills at 24.9 t/s streamed at `pp512` and the default `-ub`, 4.6x the 4-thread CPU
+backend with llama.cpp's weight repack on. Under `ROCKET_QUANT_RESIDENT=auto`, with 75% of its
+weights resident, it prefills at 33.8-34.0 t/s. At `pp2048` the configurations measure 24.0-24.1
+t/s streamed, 31.4-31.8 with `-b 2048 -ub 2048` and 31.9-32.1 with `auto` [HW sweep 2026-11-30].
+Its wikitext perplexity differs from the CPU backend's by −0.09% at `Q8_0` and −0.31% at `Q4_K_M`.
 
-**Conditions:** `-b 2048 -ub 2048`.
+**Conditions:** RK1 at 1028 MHz.
 
 `Q4_K_M`, at 8.28 GB, fits a ~9 GB budget and decodes at 2.7 t/s.
 
@@ -154,11 +180,14 @@ Qwen3.5 (0.8B and 9B, dense GQA) and Qwen3.6-27B, a hybrid with Gated-DeltaNet l
 prefill on the NPU through the same drop-in. The DeltaNet and SSM-scan layers are CPU-only ops,
 and the FFN and the projections offload, so the hybrid keeps its speedup.
 
-At `pp2048`, Qwen3.6-27B at `Q4_K_M` prefills at 11.5 t/s, 3.8x a CPU backend with its weight
-repack on, which runs at 3.0 t/s. Qwen3.5-9B at F16 prefills at 36.1 t/s, 4.9x the CPU backend
-[HW sweep 2026-11-01].
+Qwen3.6-27B at `Q4_K_M` prefills at 11.8 t/s streamed at `pp512`, 4.5x the 4-thread CPU backend
+with its weight repack on, which runs at 2.6 t/s. It prefills at 15.1-15.3 t/s at `pp2048` with
+`-b 2048 -ub 2048`. Under `ROCKET_QUANT_RESIDENT=auto`, which places 23% of its weights, it
+prefills at 12.6 t/s at `pp512` and 12.9 at `pp2048` [HW sweep 2026-11-29/30, 927.5 MHz].
 
-**Conditions:** the 27B at `-b 2048 -ub 2048`, the 9B at the default `-b` and `-ub`.
+Qwen3.5-9B at F16 prefills at 36.1 t/s at `pp2048` and the default `-b` and `-ub`, 4.9x the CPU
+backend [HW sweep 2026-11-01]. Its `Q4_K_M` runs at 38.3-39.8 t/s streamed at `pp512` and 53.7-54.2
+under `auto` [HW sweep 2026-11-29, 927.5 MHz].
 
 Qwen3.5-9B's wikitext perplexity differs from the CPU backend's by +0.05% at F16, −0.07% at
 `Q4_K_M` and −0.10% at `IQ4_XS`. Qwen3.6-27B's differs by −0.26% at `Q4_K_M` [HW sweep
@@ -167,11 +196,11 @@ Each is well inside its run's own error estimate of ±4.5-4.7%.
 
 **Not characterized:** Qwen3.5-0.8B's perplexity.
 
-Importance-matrix quantizations such as `IQ4_XS` take the same route as any quantized type,
-because the importance matrix is used only at quantization time. `IQ4_XS` has 256-element
-super-blocks, so `K%32` holds. Qwen3.5-9B at `IQ4_XS` prefills at 3.1x a CPU backend with the
-repack off at `pp2048` [HW sweep 2026-07-02]. At 4.80 GB, it is that model's fastest-decoding
-quantization.
+Importance-matrix quantizations such as `IQ4_XS` take the same route as any quantized type, because
+the importance matrix is used only at quantization time. `IQ4_XS` has 256-element super-blocks, so
+`K%32` holds. Qwen3.5-9B at `IQ4_XS` is 4.80 GB, that model's fastest-decoding quantization.
+
+**Not characterized:** `IQ4_XS` prefill on the current backend.
 
 ### Llama-3.2-3B, Ministral-3-3B and Phi-4-mini
 
