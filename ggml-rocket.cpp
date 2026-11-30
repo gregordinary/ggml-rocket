@@ -1000,8 +1000,9 @@ static int rocket_min_m_quant(bool repacked) {
 //                        the first ingest. That route runs the expert GEMMs as resident
 //                        int8 with no host dequant, and on gpt-oss-20b it is 1.71x the CPU
 //                        at pp512 and 2.11x at pp2048 [HW sweep 2026-08-27, 600 MHz, two
-//                        passes]. A stack that does not qualify is simply left on the CPU,
-//                        so the default is bounded below by CPU-only behaviour at any budget.
+//                        passes]. A quantized stack the budget cannot hold streams where its
+//                        experts receive rocket_moe_stream_rows() rows. Any other stack that does
+//                        not qualify is left on the CPU.
 //   ROCKET_MOE=1      -> FORCED. Claim every MUL_MAT_ID the handler can compute, including
 //                        the ones AUTO declines: an F16/F32/BF16 expert stack (no host
 //                        dequant to delete, so nothing to gain) and a stack too large for
@@ -1017,13 +1018,12 @@ static int rocket_min_m_quant(bool repacked) {
 //                        what an unset knob selects.
 //   ROCKET_MOE=0      -> OFF. Experts stay on the CPU whatever the shape.
 //
-// The fp16 streaming route is what made this opt-in in the first place: each expert weight
-// is dequantized to fp16 on the host EVERY micro-batch, and MoE has ~n_expert times more
-// distinct weights per layer than a dense model, each amortized over only
-// M_e ~= n_tokens*n_expert_used/n_expert rows -- so the dequant + dispatch dominates, where
-// the CPU's fused quantized kernel pays no dequant at all. Measured gpt-oss-20b (MXFP4)
-// pp2048 on that route: NPU 5.33 vs CPU 12.56 t/s = 0.42x [HW sweep, 600 MHz]. AUTO does
-// not take it; the native-quant route below is what replaced it.
+// The fp16 streaming route is what made this opt-in in the first place: each expert weight is
+// dequantized to fp16 on the host EVERY micro-batch, and MoE has ~n_expert times more distinct
+// weights per layer than a dense model, each amortized over only M_e ~= n_tokens*n_expert_used/
+// n_expert rows. It ran at 0.25-0.82x the CPU until the conversion moved to NEON lanes and the
+// GEMMs onto the persistent streaming context; today it wins from the row count above, so AUTO
+// takes it for what the native-quant route below cannot hold.
 enum rocket_moe_mode_e { ROCKET_MOE_OFF = 0, ROCKET_MOE_AUTO = 1, ROCKET_MOE_FORCED = 2 };
 static int rocket_moe_mode(void) {
     static const int v = [] {
@@ -1093,6 +1093,33 @@ static int rocket_moe_m_bucket_env(void) {
         return q;
     }();
     return p;
+}
+
+// ROCKET_MOE_STREAM_ROWS: the fewest rows an expert must receive (M_e) before AUTO claims a stack
+// the residency budget cannot hold and streams it -- dequantizes each expert to fp16 once a
+// micro-batch and runs the GEMM on the NPU. 0 leaves such a stack on the CPU at any row count.
+// What a streamed expert pays is its dequant and its weight pack, both proportional to K*N and
+// independent of the rows, so the floor is a row count, where a resident expert's floor is the
+// work its dispatch carries (ROCKET_MOE_MIN_WORK). Against the CPU, every expert streamed and
+// none resident [HW sweep 2026-11-29, RK1, SPLL programmed, llama.cpp b11539, repack off]:
+//
+//     M_e     DeepSeek-V2-Lite   gpt-oss-20b   Qwen3-30B-A3B
+//      12          0.63x
+//      16                           0.96x
+//      24          0.97x
+//      32                           1.64x          1.20x
+//      48          1.45x
+//      64                           2.48x
+//     128                                          1.55x
+//     192/256      1.42x            3.71x
+//
+// The crossing is between 16 and 25 rows on the three, and 32 is above all of them. With about
+// half the experts resident, streaming the rest over leaving it on the CPU reads, under the default
+// placement, 1.61x at 32 rows and 2.14x at 64 on gpt-oss, 1.13x at 32 and 1.37x at 48 on DeepSeek,
+// and 1.14x at 32 and 1.28x at 128 on Qwen3-30B-A3B, whose 80 of 144 stacks are what the RAM holds.
+static int rocket_moe_stream_rows(void) {
+    static const int v = [] { const int x = rocket_knob_int("ROCKET_MOE_STREAM_ROWS", 32); return x < 0 ? 0 : x; }();
+    return v;
 }
 
 // ROCKET_MOE_MIN_WORK: the least work ONE expert dispatch must carry, in mega-MACs
@@ -5675,30 +5702,18 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
         ROCKET_LOGI("[moe-int8] experts exercised: %ld resident on the NPU (%zuMB), %ld streamed "
                     "via dequant->fp16 -- %.0f%% of the per-micro-batch dequant removed\n",
                     ctx->moe_n_resident, ctx->moe_i8_resident_bytes >> 20, streamed, res_pct);
-        // Say what that number MEANS, because the relationship is not the linear one it looks
-        // like. A streamed expert pays a weight dequant that is INDEPENDENT of its row count
-        // (it decodes the whole [N,K] whatever the router gave it), while a resident one pays a
-        // GEMM that shrinks with M. So the streamed remainder's share of the wall clock grows as
-        // the prefill shortens, and the route falls off a cliff rather than degrading smoothly:
-        // measured on gpt-oss at pp512, 99% resident is 17.6 t/s and 82% resident is 12.2 --
-        // below the 14.1 you get by simply leaving the experts on the CPU [HW sweep 2026-07-14]. Residency is not a
-        // nice-to-have for this route; it IS the route.
-        // 80%, and the threshold is CONSERVATIVE rather than measured at its edge: on the
-        // 2026-08-27 build 91% resident was the fastest arm on this board, 52% read below the
-        // experts-on-CPU baseline at pp512, and nothing has bracketed the crossover between
-        // them. So this
-        // warns over a range that includes configurations which are still a win -- the right
-        // direction for a warning whose subject is a silent 0.97x.
-        if (res_pct < 80.0)
-            ROCKET_LOGW("[moe-int8] only %.0f%% resident -- a streamed expert's dequant does not "
-                        "shrink with the row count, so a poorly-resident run can read BELOW "
-                        "leaving the experts on the CPU at short prefill (measured 0.97x at "
-                        "pp512 and 52%% resident). Under the default the pre-flight reserves a "
-                        "stack before claiming its op, so reaching here means either a limit it "
-                        "cannot see ahead -- an exhausted NPU IOVA window, raise ROCKET_N_THREADS "
-                        "-- or ROCKET_MOE=1, which claims the op without reserving anything. "
-                        "Raise ROCKET_MOE_CACHE_MB if the RAM is there, or set ROCKET_MOE=0 to "
-                        "leave the experts on the CPU.\n", res_pct);
+        // Under the default the streamed remainder is stacks the budget could not hold, taken only
+        // where their experts get enough rows to win (rocket_moe_stream_rows). ROCKET_MOE=1 streams
+        // at any row count, and there a short micro-batch is a loss: a streamed expert's dequant
+        // does not shrink with its rows, so DeepSeek-V2-Lite half resident reads 0.77x the CPU at
+        // pp128 (12 rows an expert) and 1.64x at pp512 (48) [HW sweep 2026-11-29].
+        if (res_pct < 80.0 && rocket_moe_mode() == ROCKET_MOE_FORCED)
+            ROCKET_LOGW("[moe-int8] only %.0f%% resident under ROCKET_MOE=1 -- a streamed expert's "
+                        "dequant does not shrink with its row count, so a short micro-batch (under "
+                        "~32 rows an expert) can run BELOW leaving the experts on the CPU. The "
+                        "default placement streams an unreserved stack only from "
+                        "ROCKET_MOE_STREAM_ROWS rows. Raise ROCKET_MOE_CACHE_MB if the RAM is "
+                        "there.\n", res_pct);
         // What that residency cost, once: the price of admission to the route above. It is
         // paid inside the first prefill and it is minutes on a large MoE, so it is reported
         // next to the win rather than left to be discovered as a startup hang. It is also
@@ -6782,12 +6797,13 @@ static bool rk_moe_preflight_admit(const std::string & key, int64_t K, int64_t N
         // the tool this placement is measured with. Say WHICH budget bound it, because the
         // two have different exits.
         ROCKET_LOGI("[moe-int8] resident budget reached after %zu expert stacks (%zuMB RAM "
-                    "of which %zuMB is GGUF source, %zuMB IOVA) -- the rest of the experts "
-                    "stay on the CPU, which is a partial offload and not a loss. %s\n",
+                    "of which %zuMB is GGUF source, %zuMB IOVA) -- the rest of the stacks "
+                    "stream to the NPU as fp16 where an expert receives at least %d rows "
+                    "(ROCKET_MOE_STREAM_ROWS), and run on the CPU below that. %s\n",
                     g_moe_pf.stacks.size(),
                     (g_moe_pf.ram_used + g_moe_pf.src_used) >> 20,
                     g_moe_pf.src_used >> 20,
-                    g_moe_pf.iova_used >> 20,
+                    g_moe_pf.iova_used >> 20, rocket_moe_stream_rows(),
                     fits_ram ? "Bound by NPU IOVA: raise ROCKET_N_THREADS for more per-fd "
                                "window."
                              : "Bound by RAM: raise ROCKET_MOE_CACHE_MB if it is there.");
@@ -6809,18 +6825,20 @@ static bool rk_moe_preflight_decided(const std::string & key, bool * admitted) {
 }
 
 // What a backend may do with a stack's experts, asked once per (backend, stack) before the
-// first of them is ingested. UNDECIDED: the pre-flight never admitted this stack, which under
-// the default means its op was never claimed and under ROCKET_MOE=1 means nothing is
-// reserved, so the backend's own budget decides. CLAIMED: this backend holds one charged
-// copy and ingests without re-judging it. REFUSED: the op was placed, but every charged copy
-// belongs to another live backend and a new one does not fit, so this backend streams the
-// stack -- slower, and never past the budget.
-enum rk_moe_claim_e { RK_MOE_UNDECIDED = 0, RK_MOE_CLAIMED = 1, RK_MOE_REFUSED = 2 };
+// first of them is ingested. UNDECIDED: the pre-flight was never asked about this stack, which
+// is ROCKET_MOE=1, where nothing is reserved and the backend's own budget decides. CLAIMED:
+// this backend holds one charged copy and ingests without re-judging it. DECLINED: the stack
+// does not fit the budget, and its op was claimed to stream (rocket_moe_stream_rows), so none
+// of its experts is ingested. REFUSED: the op was placed, but every charged copy belongs to
+// another live backend and a new one does not fit, so this backend streams the stack --
+// slower, and never past the budget.
+enum rk_moe_claim_e { RK_MOE_UNDECIDED = 0, RK_MOE_CLAIMED = 1, RK_MOE_REFUSED = 2, RK_MOE_DECLINED = 3 };
 static int rk_moe_preflight_claim(const std::string & key) {
     if (key.empty()) return RK_MOE_UNDECIDED;
     std::lock_guard<std::mutex> lk(g_moe_pf.mu);
     auto it = g_moe_pf.stacks.find(key);
-    if (it == g_moe_pf.stacks.end() || !it->second.admitted) return RK_MOE_UNDECIDED;
+    if (it == g_moe_pf.stacks.end()) return RK_MOE_UNDECIDED;
+    if (!it->second.admitted)        return RK_MOE_DECLINED;
     rk_moe_stack & st = it->second;
     if (st.claimed < st.copies) { st.claimed++; return RK_MOE_CLAIMED; }
     // A new copy pays its own codes and IOVA, and the source only if no copy holds it now.
@@ -7005,12 +7023,11 @@ static int rocket_moe_bucket_m(ggml_backend_rocket_context * ctx, int M, int K, 
 // is the total resident bytes.
 //
 // Removing 60% of the tax is NOT worth 60% of the win, though. What a streamed expert keeps
-// paying is M-independent, so the remainder's share of the wall grows as the prefill
-// shortens and a partly-resident model can land BELOW leaving the experts on the CPU:
-// gpt-oss-20b at pp512 is 17.6 t/s at 99% resident and 12.2 at 82%, against 14.1 for the CPU
-// [HW sweep 2026-07-14]. That is why the placement decision is taken in supports_op, before
-// any of this runs -- see rk_moe_preflight_admit. This path is reached with the stack already
-// reserved under the default; the budget test below is the ROCKET_MOE=1 arm's, and the
+// paying is M-independent, so the remainder's share of the wall grows as the prefill shortens,
+// and under ~25 rows an expert it costs more than the CPU does. That is why the placement
+// decision is taken in supports_op, before any of this runs -- see rk_moe_preflight_admit and
+// rocket_moe_stream_rows. Under the default this path is reached with the stack already reserved,
+// or declined and streaming whole; the budget test below is the ROCKET_MOE=1 arm's, and the
 // fallbacks past it are the ones no pre-flight can predict.
 static const rocket_moe_i8_expert * rocket_moe_expert_resident(
         ggml_backend_rocket_context * ctx, const ggml_tensor * as, const std::string & base,
@@ -7048,7 +7065,8 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
     if (ctx->moe_i8_full) { ctx->moe_streamed_keys.insert(key); return nullptr; }
 
     // This backend's claim on the stack's resident copy, taken once, before its first expert
-    // is ingested (see rk_moe_preflight_claim). A refused claim streams the whole stack here.
+    // is ingested (see rk_moe_preflight_claim). A refused or declined one streams the whole
+    // stack here.
     auto cl = ctx->moe_claims.find(base);
     if (cl == ctx->moe_claims.end()) {
         // The slot first and the claim second, so an allocation that throws cannot strand a
@@ -7060,7 +7078,10 @@ static const rocket_moe_i8_expert * rocket_moe_expert_resident(
                         "copy and a second one does not fit the residency budget -- this "
                         "backend streams its experts via dequant->fp16\n", base.c_str());
     }
-    if (cl->second == RK_MOE_REFUSED) { ctx->moe_streamed_keys.insert(key); return nullptr; }
+    if (cl->second == RK_MOE_REFUSED || cl->second == RK_MOE_DECLINED) {
+        ctx->moe_streamed_keys.insert(key);
+        return nullptr;
+    }
 
     // Charge the budget for the int8 codes, the group scales, AND the expert's GGUF source
     // bytes (as->nb[2] is exactly one expert's payload).
@@ -8185,12 +8206,13 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // can be held in that regime. Two conditions, each of which is a loss and not
             // merely a wash when it fails:
             //
-            //  - A GGUF-QUANTIZED stack. Deleting the per-micro-batch host dequant IS the
-            //    win; an F16/F32/BF16 stack has no dequant to delete, so what is left is the
-            //    streaming route that measured 0.42-0.90x. It stays reachable via ROCKET_MOE=1.
-            //  - THE WHOLE STACK RESERVED, before the first ingest. See rk_moe_preflight_admit
-            //    for why partial residency is a cliff rather than a proportional win, and why
-            //    the grain is one weight stack.
+            //  - A GGUF-QUANTIZED stack. The native route deletes its per-micro-batch host dequant.
+            //    An F16/F32/BF16 stack has none to delete and takes the streaming route, whose gain
+            //    over the CPU's F16 kernel is not measured on today's form; ROCKET_MOE=1 takes it.
+            //  - THE WHOLE STACK RESERVED, before the first ingest (rk_moe_preflight_admit), or, for
+            //    a stack the budget cannot hold, enough rows an expert to stream
+            //    (rocket_moe_stream_rows). The grain is one weight stack either way: a stack half
+            //    ingested would stream at row counts where streaming loses.
             if (!a_quant || !rocket_moe_native_on()) return false;
             if ((K % 32) || (N % 32)) return false;   // int8 weight k-group AND N-group
             // TWO FLOORS, AND THEY ARE DIFFERENT QUESTIONS. n_tokens answers neither, and
@@ -8274,8 +8296,14 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             // comfortably inside int64 for any shape a real MoE produces.
             if (moe_m_e * K * N < (int64_t)rocket_moe_min_work_mmac() * 1000000) return false;
             const std::string moe_key = rocket_weight_key(a);
+            if (moe_key.empty()) return false;        // nothing to reserve or to key the ledger on
+            // A stack the pre-flight does not admit streams where its experts receive enough rows
+            // (rocket_moe_stream_rows), and stays on the CPU below that. The reservation is
+            // process-wide and permanent; this half is per micro-batch, and moving a streamed op
+            // between backends costs nothing, because it holds nothing.
+            const bool moe_streams = rocket_moe_stream_rows() > 0 && moe_m_e >= rocket_moe_stream_rows();
             bool moe_admitted = false;
-            if (rk_moe_preflight_decided(moe_key, &moe_admitted)) return moe_admitted;
+            if (rk_moe_preflight_decided(moe_key, &moe_admitted)) return moe_admitted || moe_streams;
             const int moe_group = rocket_moe_pick_group((int)K, (int)N);
             if (moe_group <= 0) return false;         // no legal K-group -> fp16 route only
             // The buffer is what ROCKET_MOE_CHARGE_ALL_SOURCE charges: llama.cpp mmaps
@@ -8285,7 +8313,8 @@ static bool ggml_backend_rocket_device_supports_op_impl(ggml_backend_dev_t dev, 
             const void * src_buf   = (const void *)a->buffer;
             const size_t src_buf_b = a->buffer ? ggml_backend_buffer_get_size(a->buffer) : 0;
             return rk_moe_preflight_admit(moe_key, K, N, a->ne[2],
-                                          moe_group, (size_t)a->nb[2], src_buf, src_buf_b);
+                                          moe_group, (size_t)a->nb[2], src_buf, src_buf_b)
+                || moe_streams;
         }
         case GGML_OP_FLASH_ATTN_EXT: {
             // Offload the fused attention op (LLM prefill). Gate exactly what the handler

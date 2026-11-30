@@ -352,14 +352,36 @@ static int moe_budget_child(void) {
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
     int fails = 0;
     printf("  -- ROCKET_MOE unset (AUTO), ROCKET_MOE_CACHE_MB=1 --\n");
-    // The whole point of the pre-flight: a stack that will not fit is declined OUTRIGHT,
-    // before any ingest, so the experts run on the CPU instead of half-ingesting into the
-    // streamed-remainder loss that partial residency is.
-    // Real expert dimensions, deliberately: a toy 256x256 stack is declined by the
-    // per-dispatch work floor long before the budget is consulted, so the case would pass
-    // while testing nothing about the pre-flight.
+    // A stack the budget cannot hold is never half-ingested. It streams where its experts receive
+    // ROCKET_MOE_STREAM_ROWS rows (default 32), and stays on the CPU below that: 4 of 32 routed
+    // gives 32 rows at 256 tokens and 31 at 255.
+    // Real expert dimensions, deliberately: a toy 256x256 stack is declined by the per-dispatch
+    // work floor long before the budget is consulted, so the case would pass while testing
+    // nothing about the pre-flight.
+    const bool rk76 = rk_is_rk3576();
+    CHECK( !moe_supported(dev, 2880, 2880, 32, 255, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight"),
+           "MoE: over the RAM budget, M_e=31 -> CPU (under the stream floor)" );
+    CHECK( moe_supported(dev, 2880, 2880, 32, 256, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight") == !rk76,
+           rk76 ? "MoE: over the RAM budget, M_e=32 -> CPU (rk3576)"
+                : "MoE: over the RAM budget, M_e=32 -> offload (streamed, the same stack)" );
+    CHECK( !moe_supported(dev, 2880, 2880, 32, 255, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight"),
+           "MoE: and M_e=31 again            -> CPU (the stream half is per micro-batch)" );
+    CHECK( moe_supported(dev, 2880, 2880, 32, 512, GGML_TYPE_Q8_0, "blk.1.ffn_gate_exps.weight") == !rk76,
+           rk76 ? "MoE: over budget, first asked at M_e=64 -> CPU (rk3576)"
+                : "MoE: over budget, first asked at M_e=64 -> offload (streamed)" );
+    return fails;
+}
+
+// ROCKET_MOE_STREAM_ROWS=0 restores the placement that leaves every unreserved stack on the CPU.
+static int moe_budget_nostream_child(void) {
+    setenv("ROCKET_MOE_CACHE_MB", "1", 1);
+    setenv("ROCKET_MOE_STREAM_ROWS", "0", 1);
+    unsetenv("ROCKET_MOE");
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_rocket_reg(), 0);
+    int fails = 0;
+    printf("  -- ROCKET_MOE unset (AUTO), ROCKET_MOE_CACHE_MB=1, ROCKET_MOE_STREAM_ROWS=0 --\n");
     CHECK( !moe_supported(dev, 2880, 2880, 8, 512, GGML_TYPE_Q8_0, "blk.0.ffn_gate_exps.weight"),
-           "MoE: stack over the RAM budget  -> CPU (pre-flight declines, no half-ingest)" );
+           "MoE: stack over the RAM budget  -> CPU (streaming off)" );
     return fails;
 }
 
@@ -381,6 +403,7 @@ static int moe_budget_child(void) {
 static int moe_src_charge_cases(bool all_src) {
     if (all_src) setenv("ROCKET_MOE_CHARGE_ALL_SOURCE", "1", 1);
     else         unsetenv("ROCKET_MOE_CHARGE_ALL_SOURCE");
+    setenv("ROCKET_MOE_STREAM_ROWS", "0", 1);   // count the reserved stacks, not the streamed ones
     unsetenv("ROCKET_MOE");
 
     ggml_backend_reg_t reg = ggml_backend_rocket_reg();
@@ -639,6 +662,7 @@ int main() {
     // MoE routed-expert placement. Each mode is a forked child (see run_moe_child).
     fails += run_moe_child(moe_auto_child);
     fails += run_moe_child(moe_budget_child);
+    fails += run_moe_child(moe_budget_nostream_child);
     fails += run_moe_child(moe_off_child);
     fails += run_moe_child(moe_forced_child);
 

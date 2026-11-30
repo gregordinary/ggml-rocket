@@ -184,6 +184,16 @@ static int test_moe_ledger_child(void) {
     CHECK(claims_b["big"] == RK_MOE_REFUSED && g_moe_pf.ram_used == ram0,
           "backend B's second copy does not fit and is refused, not admitted past the budget");
 
+    // A stack no copy of which fits is declined for every backend, and a stack the pre-flight was
+    // never asked about is not: the first streams whole, the second is ROCKET_MOE=1's, which its
+    // backend's own budget judges.
+    CHECK(!rk_moe_preflight_admit("huge", BK, BN, BE * 8, (int)G, bsrc, nullptr, 0),
+          "a stack past the budget is not admitted");
+    CHECK(rk_moe_preflight_claim("huge") == RK_MOE_DECLINED && g_moe_pf.ram_used == ram0,
+          "its experts are declined at the claim, and nothing is charged");
+    CHECK(rk_moe_preflight_claim("unasked") == RK_MOE_UNDECIDED,
+          "a stack the pre-flight never saw stays undecided");
+
     // Different keys: B places the small stack while A is live.
     CHECK(rk_moe_preflight_admit("small", SK, SN, SE, (int)G, ssrc, nullptr, 0),
           "the pre-flight admits the small stack");
