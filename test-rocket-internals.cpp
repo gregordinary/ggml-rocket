@@ -1040,6 +1040,71 @@ static void test_breaker(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A quantized weight the residency budget declines is streamed, and the streaming path dequantizes
+// it. So the decline must come before the resident path's own dequant: here the weight has no data,
+// and a resident path that decoded it before declining would read it.
+static void test_resident_decline_first(void) {
+    printf("-- residency declines before it dequantizes\n");
+    ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * g = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(g, GGML_TYPE_Q8_0, 256, 256);
+    ggml_set_name(w, "blk.0.ffn_up.weight");
+    ggml_tensor * b = ggml_new_tensor_2d(g, GGML_TYPE_F32, 256, 512);
+    ggml_tensor * mm = ggml_mul_mat(g, w, b);
+    ggml_backend_rocket_context c;
+    c.dev = reinterpret_cast<rocket_ctx *>(&c);          // never reached: every case declines first
+    c.dev_resident_full = true;
+    CHECK(ggml_backend_rocket_mul_mat_prepacked(&c, mm, 512, 256, 256) == -1, "a full device declines unread");
+    c.dev_resident_full = false;
+    c.cache_budget = 1024;
+    CHECK(ggml_backend_rocket_mul_mat_prepacked(&c, mm, 512, 256, 256) == -1, "a spent budget declines unread");
+    c.cache_budget = 0;
+    c.resident_floor_bytes = (size_t)1 << 60;
+    CHECK(ggml_backend_rocket_mul_mat_prepacked(&c, mm, 512, 256, 256) == -1 && c.dev_resident_full,
+          "free RAM under the floor declines unread, and latches");
+    c.dev = nullptr;
+    ggml_free(g);
+}
+
+// ---------------------------------------------------------------------------
+// The residency floor under ROCKET_QUANT_RESIDENT=auto holds the mapped GGUF: each mapped weight
+// buffer counts once, a buffer that is not a mapping does not, an F16 weight keeps the plain
+// reserve, and the F16 route (resident_holds_source unset) is untouched.
+static void test_resident_floor(void) {
+    printf("-- residency floor and the mapped weight buffer\n");
+    const size_t GiB = (size_t)1 << 30;
+    ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(ip);
+    ggml_tensor * q = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, 64, 64);
+    ggml_tensor * r = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, 64, 64);
+    ggml_tensor * h = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, 64, 64);
+    // A mapping is only counted, never read, so its size need not be backed.
+    static char page[64] __attribute__((aligned(64)));
+    ggml_backend_buffer_t m1 = ggml_backend_cpu_buffer_from_ptr(page, 16 * GiB);
+    ggml_backend_buffer_t m2 = ggml_backend_cpu_buffer_from_ptr(page, 4 * GiB);
+    ggml_backend_buffer_t an = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 4096);
+    q->buffer = m1; h->buffer = m1;
+
+    ggml_backend_rocket_context c;
+    c.resident_floor_bytes = 9 * GiB;
+    CHECK(rk_resident_floor(&c, q) == 9 * GiB, "an explicit budget or the F16 route keeps the reserve");
+    c.resident_holds_source = true;
+    CHECK(rk_resident_floor(&c, h) == 9 * GiB, "an F16 weight keeps the reserve");
+    CHECK(rk_resident_floor(&c, q) == 18 * GiB, "a mapped 16 GiB file raises the floor to 18 GiB");
+    CHECK(rk_resident_floor(&c, q) == 18 * GiB, "and is counted once");
+    r->buffer = m2;
+    CHECK(rk_resident_floor(&c, r) == 22 * GiB, "a second mapping (a split GGUF) adds to it");
+    r->buffer = an;
+    CHECK(rk_resident_floor(&c, r) == 22 * GiB, "a buffer that is not a mapping adds nothing");
+    ggml_backend_rocket_context d;
+    d.resident_floor_bytes = 9 * GiB; d.resident_holds_source = true;
+    r->buffer = m2;
+    CHECK(rk_resident_floor(&d, r) == 9 * GiB, "a file the reserve already covers changes nothing");
+    ggml_backend_buffer_free(m1); ggml_backend_buffer_free(m2); ggml_backend_buffer_free(an);
+    ggml_free(wctx);
+}
+
+// ---------------------------------------------------------------------------
 // Repacked-weight sources: a weight in ggml-cpu's CPU_REPACK buffer is claimed only through its
 // registered original bytes, and its weight key is one key whether supports_op computes it (data
 // at the repacked copy) or compute does (data pointed at the registered bytes). The MoE
@@ -1528,6 +1593,8 @@ int main(void) {
     test_moe_scratch();
     test_act_memo();
     test_breaker();
+    test_resident_decline_first();
+    test_resident_floor();
     test_repacked_sources();
     test_moe_bucket();
     test_nvfp4_bf16();

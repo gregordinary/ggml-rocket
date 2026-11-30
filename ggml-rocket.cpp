@@ -439,6 +439,11 @@ struct ggml_backend_rocket_context {
     // the not-yet-faulted GGUF pages as free); the byte budget alone can over-commit a model
     // that does not fit ~2x. The board has no swap, so an over-commit is a hard kill.
     size_t resident_floor_bytes = 0;
+    // Set under ROCKET_QUANT_RESIDENT=auto: the floor also holds the model's mapped GGUF
+    // (rk_resident_floor). The buffers counted so far and their bytes follow.
+    bool   resident_holds_source = false;
+    std::unordered_set<const void *> resident_src_bufs;
+    size_t resident_src_bytes = 0;
 
     // Outcome of the fp16 residency admission above, reported at teardown. The BUDGET is
     // visible from the init line; the OUTCOME is not, and without it a run whose cache filled
@@ -813,6 +818,28 @@ static inline void rk_f16_mark_resident(ggml_backend_rocket_context * ctx, const
 static inline void rk_f16_mark_evicted(ggml_backend_rocket_context * ctx, long n) {
     ctx->f16_n_resident -= n;            // a shape drift re-packs; without this it counts twice
 }
+// The MemAvailable floor at which a residency admission stops, for a weight about to be made
+// resident. MemAvailable reports page cache as free, and the GGUF is mapped, so a floor of the
+// reserve alone lets the resident copies evict it. CPU decode reads the whole file on every token,
+// and a file that no longer fits the cache is read from storage each time: after an `auto` prefill
+// of Gemma-4-12B Q8_0 (a 12 GiB file on a 31 GiB board, 94% of its weights resident) decode pulled
+// 156 MB/s off the NVMe and 24 tokens had not finished in 48 minutes, against 1.76 t/s streamed and
+// 1.68 t/s at this floor [HW sweep 2026-11-30, RK1]. So under ROCKET_QUANT_RESIDENT=auto the floor is
+// at least the mapped weight buffers seen so far and RK_RESIDENT_SRC_HEADROOM, which covers what the
+// process still allocates after the admission stops (1.3 GB measured). A buffer that is not a
+// mapping is already out of MemAvailable.
+#define RK_RESIDENT_SRC_HEADROOM ((size_t)2 << 30)
+static size_t rk_resident_floor(ggml_backend_rocket_context * ctx, const ggml_tensor * src0) {
+    if (!ctx->resident_holds_source || !src0 || !ggml_is_quantized(src0->type))
+        return ctx->resident_floor_bytes;
+    ggml_backend_buffer_t buf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    if (buf && strcmp(ggml_backend_buffer_name(buf), "CPU_Mapped") == 0
+            && ctx->resident_src_bufs.insert(buf).second)
+        ctx->resident_src_bytes += ggml_backend_buffer_get_size(buf);
+    const size_t held = ctx->resident_src_bytes ? ctx->resident_src_bytes + RK_RESIDENT_SRC_HEADROOM : 0;
+    return held > ctx->resident_floor_bytes ? held : ctx->resident_floor_bytes;
+}
+
 // First non-per-call decline wins: the later ones are its consequences (the latch makes every
 // subsequent weight decline for the same reason), so the first is the one that names the fix.
 static inline void rk_f16_stop(ggml_backend_rocket_context * ctx, const char * fmt, ...) {
@@ -4730,41 +4757,48 @@ static int ggml_backend_rocket_mul_mat_prepacked(
     // under its own name would hold the same weight twice, permanently (see
     // wcache_fused_members); the streaming fallback is correct and costs only a per-call packB.
     if (ctx->wcache_fused_members.count(key)) return -1;
-    // Build (pack + cache + madvise) the resident weight, planning its tile layout at pack_m.
-    // Returns the weight, or nullptr if the NPU's 32-bit IOVA window is full / over budget --
-    // in which case the caller streams this weight via the per-call mt path. Once the window
-    // fills (a prior pack failed), dev_resident_full latches so new weights stop trying (those
-    // allocs would fail too and could starve the mt fallback); already-resident weights keep working.
-    // Packs from b_src (fp16 [N,K]) -- src0->data for an F16 weight (zero-copy), or a
-    // transient dequant buffer for a quantized one (ROCKET_QUANT_RESIDENT). The resident
-    // BO becomes the only persistent fp16 copy, so the dequant buffer can be freed after.
-    auto build_resident = [&](int pack_m, const ggml_fp16_t * b_src,
-                              int pow2, bool prescaled) -> rocket_weights * {
-        if (ctx->dev_resident_full) return nullptr;
-        const size_t est = (size_t)N * K * sizeof(ggml_fp16_t);   // resident weight bytes (M-independent)
+    // May this weight become resident? Asked BEFORE its fp16 form is built, because a declined
+    // weight is streamed, and the streaming path builds that form itself: a decline discovered after
+    // the dequant would pay it twice on every micro-batch. With one weight in ten resident that read
+    // 0.65x the streamed default on Qwen3.6-27B Q4_K_M, with no disk reads [HW sweep 2026-11-30].
+    // Once the window fills (a prior pack failed), dev_resident_full latches so new weights stop
+    // trying (those allocs would fail too and could starve the streaming path); already-resident
+    // weights keep working.
+    const size_t est = (size_t)N * K * sizeof(ggml_fp16_t);   // resident weight bytes (M-independent)
+    auto resident_admits = [&]() -> bool {
+        if (ctx->dev_resident_full) return false;
         if (ctx->cache_budget && ctx->resident_bytes + est > ctx->cache_budget) {
             rk_f16_stop(ctx, "the %zuMB resident-weight budget would not hold the next %zuMB weight",
                         ctx->cache_budget >> 20, est >> 20);
-            return nullptr;                   // over budget -> per-call mt path (frees per call)
+            return false;                     // over budget -> per-call path (frees per call)
         }
         // Runtime OOM guard (no swap): if free RAM has fallen to the reserve floor, stop making
         // weights resident and stream the rest. The static byte budget is sized from init-time
         // MemAvailable, which counts the not-yet-faulted (reclaimable) GGUF pages as free -- but an
         // F16 resident tile DUPLICATES its still-mapped GGUF weight, so a model that does not fit
         // ~2x can approach the ceiling before the byte budget trips. This latch stops it first.
-        if (ctx->resident_floor_bytes) {
+        if (const size_t floor_b = rk_resident_floor(ctx, src0)) {
             const size_t avail = rocket_meminfo_bytes("MemAvailable");
-            if (avail && avail < ctx->resident_floor_bytes) {
+            if (avail && avail < floor_b) {
                 ctx->dev_resident_full = true;   // latch: the rest streams (per-call mt)
                 rk_f16_stop(ctx, "MemAvailable %zuMB fell below the %zuMB reserve floor",
-                            avail >> 20, ctx->resident_floor_bytes >> 20);
+                            avail >> 20, floor_b >> 20);
                 if (rocket_debug_on())
                     GGML_LOG_DEBUG("[prepack] MemAvailable %zuMB < floor %zuMB at resident=%zuMB"
                             " -> streaming remaining weights\n",
-                            avail >> 20, ctx->resident_floor_bytes >> 20, ctx->resident_bytes >> 20);
-                return nullptr;
+                            avail >> 20, floor_b >> 20, ctx->resident_bytes >> 20);
+                return false;
             }
         }
+        return true;
+    };
+    // Build (pack + cache + madvise) an admitted weight, planning its tile layout at pack_m.
+    // Returns the weight, or nullptr if the NPU's 32-bit IOVA window is full, in which case the
+    // caller streams this weight. Packs from b_src (fp16 [N,K]) -- src0->data for an F16 weight
+    // (zero-copy), or a transient dequant buffer for a quantized one (ROCKET_QUANT_RESIDENT). The
+    // resident BO becomes the only persistent fp16 copy, so the dequant buffer can be freed after.
+    auto build_resident = [&](int pack_m, const ggml_fp16_t * b_src,
+                              int pow2, bool prescaled) -> rocket_weights * {
         rocket_weights * nw = rocket_weights_pack(ctx->dev, pack_m, K, N,
                                 reinterpret_cast<const _Float16 *>(b_src));
         if (!nw) {                            // IOVA/alloc exhausted: latch + stream the rest
@@ -4831,7 +4865,7 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         // to say so. A small one-shot M is the one reason that is not a capacity decline, so it
         // does not latch a stop reason -- and if the weight is later seen at M >= max_tile it
         // goes resident and leaves the streamed set.
-        if (Mp < max_tile) { rk_f16_mark_streamed(ctx, key); return -1; }   // no resident pack
+        if (Mp < max_tile || !resident_admits()) { rk_f16_mark_streamed(ctx, key); return -1; }
         const ggml_fp16_t * b_src;
         std::vector<ggml_fp16_t> b_dq;                    // transient dequant buffer (quant only)
         int pow2 = 0;
@@ -4858,7 +4892,7 @@ static int ggml_backend_rocket_mul_mat_prepacked(
         } else {
             b_src = (const ggml_fp16_t *)src0->data;      // F16 zero-copy (the original path)
         }
-        if (!(w = build_resident(Mp, b_src, pow2, prescale))) {   // window full / over budget -> mt path
+        if (!(w = build_resident(Mp, b_src, pow2, prescale))) {   // IOVA window full -> streams
             rk_f16_mark_streamed(ctx, key);
             return -1;
         }
@@ -4980,26 +5014,23 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
     const int64_t M  = src1->ne[1];
 
     // One-time hint: quantized weights run the per-microbatch dequant path, so a
-    // small micro-batch pays the dequant more often. RESIDENCY LEADS, and unstacked:
-    // on seven of seven models measured both ways (2.2-11.9 B, three rotated passes
-    // each) ROCKET_QUANT_RESIDENT=auto at the DEFAULT -ub reads 1.35-1.75x, against
-    // 1.00-1.66x for the same flag stacked on -b 2048 -ub 2048. There is no size above
-    // which stacking wins, and PARTIAL residency does not break the rule either: on the
-    // one model that places only part of its weights the unstacked form also buys 9-13
-    // points more residency, because -b 2048 -ub 2048 spends that RAM on compute buffers
-    // before the reserve floor stops placement. So -ub 2048 is named second and as the
-    // fallback for a model whose fp16 image does not fit at all. Its own lever is
-    // 0.91-1.53x over eleven models and negative on two, so the hint promises no ratio.
+    // small micro-batch pays the dequant more often. RESIDENCY LEADS: over nine dense Q4_K_M models
+    // at pp2048, ROCKET_QUANT_RESIDENT=auto at the default -ub reads 1.28-1.44x the streamed default
+    // on seven of 2-12 B, 1.12x on Phi-4-14B, which places part of its weights, and 1.07x on
+    // Qwen3.5-0.8B. -b 2048 -ub 2048 without residency reads 1.08-1.33x on nine models of 2-27 B and
+    // 0.93x on the 0.8B, and costs no residency RAM. The two stacked beat auto alone only where part
+    // of the model streams: 1.39x on Gemma-4-12B and 1.33x on Phi-4-14B [HW sweep 2026-11-29, RK1,
+    // SPLL programmed, llama.cpp b11539].
     if (ggml_is_quantized(src0->type) && M < 2048) {
         static std::atomic<bool> ub_hinted{false};
         if (!ub_hinted.exchange(true)) {
             // Emitted on the rocket_log channel (not GGML_LOG_*) so ROCKET_LOG_STDERR
             // can surface it even when the host silences ggml (e.g. llama-bench).
             ROCKET_LOGI("[rocket] quantized prefill re-dequantizes per micro-batch at this "
-                        "-ub. ROCKET_QUANT_RESIDENT=auto removes it outright if the fp16 "
-                        "image fits RAM -- set it at this -ub, do NOT stack -ub 2048 on it. "
-                        "If it does not fit, -b 2048 -ub 2048 amortizes the dequant instead "
-                        "(model-dependent, a loss on some small models)\n");
+                        "-ub. ROCKET_QUANT_RESIDENT=auto removes it if the fp16 image fits RAM "
+                        "(measured 1.3-1.4x at 2-9 B). Where it does not fit, or fits in part, "
+                        "-b 2048 -ub 2048 amortizes the dequant instead (1.1-1.3x at 2-27 B, a "
+                        "loss at 0.8 B)\n");
         }
     }
 
@@ -5524,12 +5555,12 @@ static int ggml_backend_rocket_mul_mat_group_resident(
                         ctx->cache_budget >> 20, est >> 20);
             stream_members(); return -1;
         }
-        if (ctx->resident_floor_bytes) {
+        if (const size_t floor_b = rk_resident_floor(ctx, nodes[0]->src[0])) {
             const size_t avail = rocket_meminfo_bytes("MemAvailable");
-            if (avail && avail < ctx->resident_floor_bytes) {
+            if (avail && avail < floor_b) {
                 ctx->dev_resident_full = true;
                 rk_f16_stop(ctx, "MemAvailable %zuMB fell below the %zuMB reserve floor",
-                            avail >> 20, ctx->resident_floor_bytes >> 20);
+                            avail >> 20, floor_b >> 20);
                 stream_members(); return -1;
             }
         }
@@ -8687,6 +8718,7 @@ ggml_backend_t ggml_backend_rocket_init(void) {
                                                         : ((size_t)256 << 20);  // minimal floor
                 if (avail) ctx->cache_budget = budget;            // 0 avail -> keep default
                 ctx->resident_floor_bytes = reserve;              // runtime OOM guard
+                ctx->resident_holds_source = !rocket_f16_resident_on();
                 // rocket_log channel (not GGML_LOG_*) so ROCKET_LOG_STDERR shows this
                 // budget decision even under a host that silences ggml (llama-bench).
                 ROCKET_LOGI("[rocket] %s=auto -> resident budget %zuMB "
