@@ -10,8 +10,14 @@ and its baseline is the 8-thread CPU backend on the same GGUF.
 
 A figure dated 2026-11-21 or 2026-11-22 was measured with SPLL programmed, CPU governor
 `performance`, kernel 7.3.3 and `rocket` 1.3.0. It ran the backend of 2026-11-11, unless its
-Conditions line names the backend of 2026-11-22, which has the current defaults. It ran on an RK1
-at 927.5 MHz (the 900 MHz request), unless its Conditions line names a second RK1 at 1028 MHz.
+Conditions line names the backend of 2026-11-22. It ran on an RK1 at 927.5 MHz (the 900 MHz
+request), unless its Conditions line names a second RK1 at 1028 MHz.
+
+A figure dated 2026-11-29 or 2026-11-30 was measured with SPLL programmed, CPU governor
+`performance`, llama.cpp b11539 and 4 threads pinned to the A76 cores (`taskset 0xf0 -t 4`). Its NPU
+configurations ran `--repack 0` at the 900 MHz request, on either of those two RK1s and on the
+builds that [MEASUREMENTS.md](MEASUREMENTS.md#the-series-of-2026-11-29-and-2026-11-30) lists. Its
+table or Conditions line gives the NPU's clock.
 
 ## Recommended configurations
 
@@ -21,19 +27,20 @@ needs an environment variable. Add the settings the table gives for the workload
 
 | Workload | Precision | Add | Effect |
 |---|---|---|---|
-| Interactive chat, short prompts | Any | `taskset 0xf0 -t 4`, and a `Q4_K_M` GGUF for decode t/s | The turn is decode-bound, so the quantization and the thread placement set its speed. A quantized prompt under 256 rows stays on the CPU, and an F16 one under 24 |
-| Agentic, RAG or long prompts | Quantized GGUF whose fp16 form fits RAM, wholly or partly | `ROCKET_QUANT_RESIDENT=auto`, at the default `-ub` | 1.35-1.75x the default configuration's prefill on seven dense models of 1.8-11.9 B. Needs free RAM of about the fp16 model size |
-| Agentic, RAG or long prompts | Quantized GGUF whose fp16 form does not fit | `-b 2048 -ub 2048` | 0.91-1.53x the default `-ub 512`, by model, so measure it |
+| Interactive chat, short prompts | Any | `taskset 0xf0 -t 4`, and a `Q4_K_M` GGUF for decode t/s | The turn is decode-bound, so the quantization and the thread placement set its speed. A quantized prompt under 48 rows stays on the CPU, and an F16 one under 24 |
+| Agentic, RAG or long prompts | Quantized GGUF whose fp16 form fits RAM, wholly or mostly | `ROCKET_QUANT_RESIDENT=auto`, at the default `-ub` | 1.27-1.44x the default configuration's prefill on six `Q4_K_M` models of 2-9 B that fit wholly, 1.40x on Gemma-4-12B and 1.33x on Phi-4 (14B). Needs free RAM of about the fp16 model size ([Quantized weights](#quantized-weights)) |
+| Agentic, RAG or long prompts | Quantized GGUF whose fp16 form mostly does not fit, such as Qwen3.6-27B | `-b 2048 -ub 2048` | 1.07-1.33x the default `-ub 512` on nine models of 2-27 B, and 0.91-0.97x on Qwen3.5-0.8B ([Quantized GGUFs](#quantized-ggufs)) |
 | Agentic or RAG, repeated prefill | F16, with RAM for ~2x the model | `ROCKET_F16_RESIDENT=auto`, and `ROCKET_N_THREADS=6` where the IOVA window fills | 1.13-1.21x the default configuration's prefill on four models of 3-9 B ([F16 weights](#f16-weights)) |
 | Agentic or RAG, repeated prefill | F16, with RAM for ~1.5x the model | `ROCKET_INT8=1 ROCKET_INT8_RESIDENT=1` | 1.15-1.21x the default configuration's prefill on four models of 3-9 B ([Quantization and prefill speed](#quantization-and-prefill-speed)), at a wikitext perplexity 0.7-2.8% above fp16. Where free RAM holds the int8 budget at its 4096 MB minimum, the weights past it run on the fp16 route, 4-8% slower at 8-9 B |
-| Medium or long prompts | MoE whose experts offload (gpt-oss, DeepSeek-V2-Lite, Qwen3-30B-A3B, Inkling-2-Mini) | `-b 2048 -ub 2048` and `ROCKET_N_THREADS=6` | Gives each expert dispatch four times the rows. Its gain over the default `-ub` under the current MoE placement is not characterized ([MOE.md](MOE.md#micro-batch-size)) |
+| Medium or long prompts | MoE whose experts offload (gpt-oss, DeepSeek-V2-Lite, Qwen3-30B-A3B, Inkling-2-Mini) | `-b 2048 -ub 2048` and `ROCKET_N_THREADS=6` | `-ub 2048` measures 1.12x the default `-ub` on gpt-oss-20b and 1.11-1.12x on DeepSeek-V2-Lite ([MOE.md](MOE.md#micro-batch-size)) |
+| Medium or long prompts | gpt-oss-20b on a board short of RAM | `-b 2048 -ub 2048` and `ROCKET_MOE_CACHE_MB=256` | 0.97x the default budget's prefill with no resident expert and no ingest, where the default holds ~15 GB of expert codes ([MOE.md](MOE.md#raising-the-budget)) |
 | Model too large at F16 | Any | A `Q4_K_M` GGUF, or `ROCKET_INT4=1` with an F16 GGUF | Reduces the footprint at a slower prefill than fp16 |
 | Transcription service (`whisper-server` fed fixed-length chunks) | F16 Whisper | `-nt -sns`, `-ac 50*(chunk_s+4)` capped at 1500, and `temperature_inc=0` as a request field | 0.70x the server defaults' CPU core-seconds per second of audio on 20 s chunks, at better WER |
 | Voice commands, short utterances (Parakeet through whisper.cpp's `parakeet-cli`) | F16 | `ROCKET_MIN_M=16` in the STT process, and `OMP_WAIT_POLICY=PASSIVE` where another process shares its cores | Offloads the whole encoder of a command shorter than ~1.9 s, of which the default threshold offloads only part [expected] |
 
-**Conditions:** the LLM rows at `pp2048`. The F16 residency and int8 rows on a second RK1 at
-1028 MHz, at five NPU workers [HW sweep 2026-11-21]. The speech rows' conditions are in their
-sections.
+**Conditions:** the LLM rows at `pp2048`. The quantized and MoE rows [HW sweep 2026-11-29/30]. The
+F16 residency and int8 rows on a second RK1 at 1028 MHz, at five NPU workers [HW sweep 2026-11-21].
+The speech rows' conditions are in their sections.
 
 ## Weight residency
 
@@ -51,9 +58,11 @@ The cache is keyed on the weight's name and a fingerprint of its contents (sixte
 windows), not on its address or on `M`. A weight that is reloaded or replaced under the same name
 is packed again.
 
-Residency trades RAM for prefill speed. A weight that does not fit the residency budget is
-streamed instead, so requesting residency never fails a run. Admission stops at a `MemAvailable`
-minimum, `ROCKET_QUANT_RESIDENT_RESERVE_MB`, so a board without swap does not run out of memory.
+Residency trades RAM for prefill speed. A weight that does not fit the residency budget is streamed
+instead, so requesting residency never fails a run. Admission stops at a `MemAvailable` minimum,
+`ROCKET_QUANT_RESIDENT_RESERVE_MB`, so a board without swap does not run out of memory. For a
+quantized GGUF, `auto` raises that minimum to keep the file in memory, as
+[Quantized weights](#quantized-weights) describes.
 
 ### F16 weights
 
@@ -86,60 +95,63 @@ backend of that date.
 ### Quantized weights
 
 `ROCKET_QUANT_RESIDENT` dequantizes and packs each quantized weight into resident fp16 buffers
-once, so prefill has neither the per-micro-batch dequantization nor the per-call `packB`.
-Quantized prefill then runs at 0.95-1.00x the same model's F16 GGUF with resident weights, and its
-perplexity is bit-identical to the streamed route's:
+once, so prefill has neither the per-micro-batch dequantization nor the per-call `packB`. Use
+`auto`, at the default `-ub`. It sizes its budget from free RAM:
 
-| Model | `Q4_K_M` streamed, t/s | `Q4_K_M` resident, t/s | F16 resident, t/s | `Q4_K_M` resident against F16 resident |
-|---|---:|---:|---:|---:|
-| Llama-3.2-3B | 39.20 | 57.72 | 60.54 | 0.95x |
-| Ministral-3-3B | 34.60 | 50.00 | 52.04 | 0.96x |
-| Phi-4-mini | 35.94 | 54.18 | 54.40 | 1.00x |
+| Model | NPU, MHz | `pp512`, streamed, t/s | `pp512`, `auto`, t/s | Speedup, `pp512` | Speedup, `pp2048` | Weights resident |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-0.8B `Q4_K_M` | 1028 | 177.5-179.8 | 199.4-202.4 | 1.11-1.14x | 1.01-1.15x | 147 of 147 |
+| SmolVLM2-2.2B `Q4_K_M` | 1028 | 152.8-153.3 | 203.5-204.4 | 1.33x | 1.27-1.28x | 165 of 165 |
+| Llama-3.2-3B `Q4_K_M` | 927.5 | 92.3-92.5 | 128.2-128.3 | 1.39x | 1.37-1.38x | 193 of 193 |
+| Ministral-3-3B `Q4_K_M` | 1028 | 88.7-88.8 | 121.8-122.3 | 1.37-1.38x | 1.33-1.34x | 179 of 179 |
+| Phi-4-mini `Q4_K_M` | 1028 | 89.1-89.3 | 126.2-126.5 | 1.42x | 1.39x | 126 of 126 |
+| Ministral-3-8B `Q4_K_M` | 1028 | 43.1-43.2 | 63.6-63.8 | 1.48x | 1.43-1.44x | 235 of 235 |
+| Qwen3.5-9B `Q4_K_M` | 927.5 | 38.3-39.8 | 53.7-54.2 | 1.35-1.41x | 1.36-1.39x | 197 of 197 |
+| Gemma-4-12B `Q4_K_M` | 927.5 | 25.5 | 34.9 | 1.37x | 1.40x | 305-307 of 325 |
+| Gemma-4-12B `Q8_0` | 927.5 | 26.4 | 32.8 | 1.24x | 1.24x | 234-237 of 325 |
+| Phi-4 (14B) `Q4_K_M` | 1028 | 24.9 | 33.8-34.0 | 1.36x | 1.33x | 202-209 of 277 |
+| Qwen3.6-27B `Q4_K_M` | 927.5 | 11.8 | 12.6 | 1.07x | 1.09x | 91-93 of 397 |
 
-**Conditions:** `pp2048` at the default `-ub`, llama.cpp b10558, governor `performance`, every
-weight resident [HW sweep 2026-08-29/31]. The streamed route's dequantization is faster from
-2026-11-29, as the next table shows.
+**Conditions:** `ROCKET_QUANT_RESIDENT=auto` against the default configuration, which streams every
+weight, at the default `-b` and `-ub` on a 31 GiB board [HW sweep 2026-11-29/30]. The Gemma and
+Qwen3.6-27B rows are one measurement each.
 
-| Model | Streamed before, t/s | Streamed, t/s | Speedup |
-|---|---:|---:|---:|
-| Llama-3.2-3B `Q4_K_M` | 62.3-62.5 | 91.9-92.1 | 1.473-1.475x |
-| Llama-3.2-3B `Q8_0` | 62.7-63.1 | 92.9-93.2 | 1.476-1.478x |
-| Qwen3.5-9B `Q4_K_M` | 24.5-25.2 | 36.1-36.5 | 1.44-1.47x |
-| Gemma-4-12B `Q4_K_M` | 16.4-16.7 | 24.4-25.3 | 1.46-1.53x |
-
-**Conditions:** RK1 at 927.5 MHz (the 900 MHz request), `pp512` at the default `-ub`, `--repack 0`,
-`taskset 0xf0 -t 4`, governor `performance`, llama.cpp b11539, three passes in rotated order
-[HW sweep 2026-11-29]. On Llama-3.2-3B the perplexity is identical on both builds at every chunk.
-
-The dequantization converts each row to fp16 in NEON lanes, and takes 0.20x the time the scalar
-conversion took. The resident route does not dequantize per call and runs at the same rate on both
-builds. Residency therefore gains less: 1.34x the streamed default on Llama-3.2-3B `Q4_K_M` at
-`pp512`, 122-126 t/s against 92. The ratios below predate the faster conversion, and the streamed
-configurations in them are slower than today's.
+On three models of 3-4 B, a resident `Q4_K_M` GGUF prefills at 0.95-1.00x the resident F16 one
+[HW sweep 2026-08-29/31]. Its perplexity is bit-identical to the streamed route's.
 
 The cost is the full fp16 footprint in resident buffers, which cancels the RAM that quantization
-saved. Use `auto`, which sizes its budget from free RAM. A blanket `1` uses the 2 GB
-`ROCKET_CACHE_MB` budget, makes only part of a larger model resident, and can be slower than the
-streamed default.
+saved. A weight the budget declines is streamed, and costs what it costs without residency. A
+blanket `1` uses the 2 GB `ROCKET_CACHE_MB` budget and makes only part of a larger model resident.
 
-Keep the default `-ub` with `auto`. The table compares the configurations on Qwen3.5-9B `Q4_K_M`:
+Under `auto`, admission stops while `MemAvailable` still covers the larger of the reserve and the
+model's mapped weight buffers plus 2 GiB. CPU decode reads the whole GGUF for every token.
+`MemAvailable` counts the page cache that holds it as free, so a minimum of the reserve alone lets
+the resident weights evict the file. The wider minimum applies where the GGUF is large against RAM:
 
-| Configuration | t/s | Speedup over the streamed default |
-|---|---:|---:|
-| Streamed, default `-ub` | 19.14 | |
-| Streamed, `-b 2048 -ub 2048` | 27.26 | 1.424x |
-| `auto` with `-b 2048 -ub 2048` | 31.78 | 1.661x |
-| `auto`, default `-ub` | 33.45 | 1.752x |
+| Model | Work | Streamed | Minimum that holds the file (`auto`) | Reserve alone |
+|---|---|---:|---:|---:|
+| Gemma-4-12B `Q8_0`, a 12 GiB file | Decode after an `auto` prefill | 1.76 t/s | 1.68 t/s | 24 tokens not finished in 48 minutes |
+| Qwen3.6-27B `Q4_K_M`, a 16 GiB file | Prefill, `pp512` | 11.8 t/s | 12.6 t/s, 1.07x streamed | 5.30 t/s, 0.45x streamed |
+| Qwen3.6-27B `Q4_K_M`, a 16 GiB file | Prefill, `pp2048` | 11.9 t/s | 12.9 t/s, 1.09x streamed | 7.28 t/s, 0.61x streamed |
 
-**Conditions:** Qwen3.5-9B `Q4_K_M`, `pp2048`, governor `performance`, every resident
-configuration 100% resident [HW sweep 2026-08-29/31]. The model's ~18 GB fp16 form fits the
-board's 31 GiB.
+**Conditions:** RK1 at 927.5 MHz, a 31 GiB board and its default 30% reserve. With the reserve
+alone, 94% of the Gemma weights and 42% of the Qwen ones were resident [HW sweep 2026-11-30].
 
-On seven models of 1.8-11.9 B, `auto` at the default `-ub` measures 1.35-1.75x the streamed
-default, and 1.00-1.66x combined with `-b 2048 -ub 2048`. The default `-ub` is faster on all
-seven, partly resident models included, because `-ub 2048` uses RAM for compute buffers that
-residency would otherwise use. Below 4 B, `-ub 2048` also costs 14-21% for reasons outside the
-dequantization.
+On the Gemma `Q8_0`, whose prefill ran 1.29-1.34x the streamed one with the reserve alone, holding
+the file lowers the prefill gain to 1.24x.
+
+> [!CAUTION]
+> Only `auto` keeps the mapped file in memory. With an explicit `ROCKET_QUANT_RESIDENT=<N>`,
+> admission stops at the reserve alone, so choose an `N` that leaves RAM for the whole GGUF. Without
+> that RAM, decode reads the file from storage on every token.
+
+Phi-4 (14B), an 8.3 GiB file that the reserve covers, decodes at 2.6 t/s both streamed and after an
+`auto` prefill [HW sweep 2026-11-30].
+
+Keep the default `-ub` with `auto` where every weight is resident. Combined with
+`-b 2048 -ub 2048`, `auto` is slower there on every model but Qwen3.5-9B. The two combined are
+ahead of `auto` alone on the partly resident Gemma-4-12B and Phi-4 (14B), as
+[Quantized GGUFs](#quantized-ggufs) shows.
 
 ### The teardown report
 
@@ -170,45 +182,97 @@ quantized weights. The host's weight repack must be off, as the README's
 [Quick start](README.md#quick-start) cautions, unless the host registers the original weight
 bytes ([Repacked weights](API.md#repacked-weights)).
 
+Streamed, a `Q4_K_M` GGUF prefills at 0.83-0.88x its F16 GGUF's streamed rate at `pp512` on five
+models of 3-9 B, and at 0.84-0.89x at `pp2048`. With `auto` residency it prefills at 1.16-1.25x
+that rate at `pp512`, and 1.15-1.23x at `pp2048` [HW sweep 2026-11-29]. At `pp512`, a `Q8_0` GGUF
+streams at 1.01x the `Q4_K_M` rate on Llama-3.2-3B and at 1.04x on Gemma-4-12B.
+
+**Not characterized:** `IQ4_XS` and the other quantized types on the current backend.
+
+### Micro-batch size
+
 The dequantization runs on every micro-batch, so a streamed quantized prefill depends on the
-micro-batch size. Where the fp16 form fits RAM, residency removes it, as
-[Quantized weights](#quantized-weights) describes. Where it does not, `-b 2048 -ub 2048` spreads
-it over more rows. The setting measures 1.18-1.53x the default `-ub 512` on dense models above
-8 B, and 0.94-1.13x on models under 4 B parameters. It is slower on two models of the eleven
-measured, so measure it per model.
+micro-batch size. `-b 2048 -ub 2048` spreads it over more rows, and needs no residency RAM:
 
-A quantized micro-batch shorter than `ROCKET_MIN_M_QUANT`, 256 rows by default, stays on the CPU.
-The offload is faster than the CPU from 142-143 rows on Qwen3.5-9B `Q4_K_M` and from 137 rows on
-Qwen3.6-27B `Q4_K_M`. The default is 1.8x that crossover, and is the row count at which quantized
-residency starts. A smaller model's crossover is expected to be later, because its per-call
-dispatch cost weighs more against its weights [expected]. Over the CPU, the offload measures:
-
-| Micro-batch, rows | 128 | 192 | 256 | 384 | 512 |
+| Model, `Q4_K_M` | NPU, MHz | Default `-ub`, t/s | `-b 2048 -ub 2048` | `auto` | `auto` with `-b 2048 -ub 2048` |
 |---|---:|---:|---:|---:|---:|
-| Qwen3.5-9B, streamed, over the CPU | 0.93x | 1.24x | 1.48-1.50x | 1.82-1.86x | 2.12-2.13x |
-| Qwen3.5-9B, `ROCKET_QUANT_RESIDENT=auto`, over the CPU | 0.92x | 1.24-1.25x | 4.19-4.22x | 4.11-4.16x | 4.07-4.17x |
-| Qwen3.6-27B, streamed, over the CPU | 0.95x | Not measured | 1.59-1.61x | 2.00-2.04x | 2.41-2.43x |
+| Qwen3.5-0.8B | 1028 | 172.8-184.1 | 0.91-0.97x | 1.01-1.15x | 0.92-0.98x |
+| SmolVLM2-2.2B | 1028 | 126.6-127.7 | 1.07-1.08x | 1.27-1.28x | 1.15-1.17x |
+| Llama-3.2-3B | 927.5 | 87.7-88.1 | 1.22x | 1.37-1.38x | 1.33-1.34x |
+| Ministral-3-3B | 1028 | 81.7-82.0 | 1.16-1.17x | 1.33-1.34x | 1.24-1.25x |
+| Phi-4-mini | 1028 | 84.6-84.8 | 1.21-1.23x | 1.39x | 1.33-1.34x |
+| Ministral-3-8B | 1028 | 40.7-40.9 | 1.26-1.27x | 1.43-1.44x | 1.40x |
+| Qwen3.5-9B | 927.5 | 37.9-39.3 | 1.24-1.30x | 1.36-1.39x | 1.37-1.42x |
+| Gemma-4-12B | 927.5 | 25.7-25.9 | 1.33x | 1.40x | 1.47x |
+| Phi-4 (14B) | 1028 | 24.0-24.1 | 1.30-1.32x | 1.33x | 1.37x |
+| Qwen3.6-27B | 927.5 | 11.7-11.9 | 1.28-1.30x | 1.09x | Not measured |
 
-**Conditions:** `Q4_K_M`, one micro-batch of M rows (`-b` and `-ub` at M) with
-`ROCKET_MIN_M_QUANT=1` and `--repack 0`, against the CPU backend with its weight repack on. Both
-run 8 threads unpinned on llama.cpp b11539 [HW sweep 2026-11-21/22].
+**Conditions:** `pp2048`, each ratio over the streamed default `-ub` within one pass. `auto` is
+`ROCKET_QUANT_RESIDENT=auto` [HW sweep 2026-11-29/30]. The combined Phi-4 configuration stopped its
+admission at the reserve alone.
 
-Quantized residency serves no micro-batch under 256 rows, because a weight becomes resident only
-at its first call of 256 rows or more. With every weight resident, a micro-batch of 256 rows or
-more runs at 4.1-4.2x the CPU on the 9B. Between the crossover and 256 rows the default keeps a
-micro-batch on the CPU. There the streamed offload measures 1.24x the CPU at 192 rows on the 9B.
-Measure the crossover on your model before lowering `ROCKET_MIN_M_QUANT` below 256.
+With the two combined, 82% of Gemma-4-12B's weights and 70% of Phi-4's are resident, against 94%
+and 75% at the default `-ub`. On a partly resident model, `-ub 2048` takes RAM for compute buffers
+that residency would otherwise use. It also amortizes the dequantization of the weights that
+stream, and on these two models that gain is the larger of the two [hypothesis]. On Qwen3.5-0.8B,
+`-ub 2048` is slower.
 
-The crossovers and the table above predate the faster fp16 conversion that
-[Quantized weights](#quantized-weights) measures, so the offload's crossover is earlier than they
-show [expected].
+### Quantized offload threshold
+
+`ROCKET_MIN_M_QUANT` sets the fewest rows a quantized weight's matmul needs to offload. Its default
+depends on where the weight is, because that decides which CPU kernel the offload replaces:
+
+- A weight in a host buffer, the case where the host's repack is off: 48 rows. The CPU runs the
+  un-repacked kernel. The offload passes it at 24-28 rows on six models, and is 1.42-1.82x as fast
+  at 48.
+- A weight in a `CPU_REPACK` buffer whose original bytes the host registered: 96 rows. The CPU runs
+  the repacked kernel. The offload passes it at 45-81 rows on seven models, and is 1.13-1.79x as
+  fast at 96.
+
+| Model | Crossover, un-repacked | Speedup at 48 rows | Crossover, repacked | Speedup at 96 rows | Speedup at 256 rows |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.5-0.8B `Q4_K_M` | 28.1 | 1.48x | 64.0 | 1.26x | 1.70x |
+| Llama-3.2-3B `Q4_K_M` | 25.5 | 1.62x | 52.7 | 1.60x | 2.87x |
+| Llama-3.2-3B `Q8_0` | 27.9 | 1.42x | 81.3 | 1.13x | 1.96x |
+| Phi-4-mini `Q4_K_M` | 24.0 | 1.71x | 50.1 | 1.71x | 2.87x |
+| Ministral-3-8B `Q4_K_M` | 26.5 | 1.73x | 45.2 | 1.79x | 3.10x |
+| Qwen3.5-9B `Q4_K_M` | 24.7 | 1.82x | 45.4 | 1.77x | 2.84x |
+| Qwen3.6-27B `Q4_K_M` | Not measured | Not measured | 44.8 | 1.77x | Not measured |
+
+**Conditions:** one micro-batch of M rows, streamed, with `ROCKET_MIN_M_QUANT=1`, on an RK1 at
+927.5 MHz, except Phi-4-mini on the one at 1028 MHz. The 48-row column is over the un-repacked CPU
+kernel on 4 pinned threads. The 96- and 256-row columns are over the repacked kernel, the faster of
+4 pinned and 8 unpinned threads. The crossovers, in rows, interpolate linearly between the lengths
+around 1.00x [HW sweep 2026-11-29].
+
+A CPU-only run keeps its repack on, so it beats the offload below the repacked crossover. At 48
+rows the offload measures 0.67-1.06x that CPU-only run on the seven. For a workload of short
+quantized prompts alone, compare the two before you turn the repack off.
+
+A prompt longer than the micro-batch ends in a shorter one, which the minimum places. On
+Llama-3.2-3B `Q4_K_M`, whose 512-row micro-batch always offloads, the tail decides the rate:
+
+| Prompt, tokens | Tail, rows | `ROCKET_MIN_M_QUANT=256`, t/s | Default (48), t/s | Speedup |
+|---:|---:|---:|---:|---:|
+| 560 | 48 | 59.2-59.5 | 68.1-68.3 | 1.15x |
+| 600 | 88 | 50.7 | 73.5-73.6 | 1.45x |
+| 640 | 128 | 44.3 | 74.9-75.1 | 1.69-1.70x |
+| 700 | 188 | 37.3-37.4 | 77.3-77.5 | 2.07-2.08x |
+| 768 | 256 | 79.2-79.4 | 79.2-79.3 | 1.00x |
+
+**Conditions:** streamed, RK1 at 927.5 MHz [HW sweep 2026-11-29].
+
+Under `ROCKET_QUANT_RESIDENT=auto`, 560 and 700 tokens measure 83.0-83.8 and 92.7-93.2 t/s at the
+default threshold. At 256 they measure 70.8-71.3 and 40.7.
+
+Quantized residency serves no micro-batch under 256 rows, because a weight becomes resident only at
+its first call of 256 rows or more. A shorter micro-batch that offloads streams its weights.
+
+### Dequantization threads
 
 The dequantization is threaded across the A76 cores by default (`ROCKET_DEQUANT_THREADS`). It is
-bit-exact and needs no extra RAM. On a 9B `Q4_K`, eight A76 and A55 threads gave
-1.33x the serial prefill at `-ub 512` and 1.19x at `-ub 2048` [HW sweep 2026-06-28].
-That run predates pinning the threads to the A76 cores. With the threaded dequantization, `Q4_K`,
-`IQ4_XS` and `Q8_0` prefill at about the same rate, from ~0.64x F16 at `pp512` to ~0.85x at
-`pp2048`.
+bit-exact and needs no extra RAM. Four threads measure 1.39-1.40x one thread at `pp512` on
+Llama-3.2-3B `Q4_K_M` and 1.38-1.43x on Qwen3.5-9B [HW sweep 2026-11-29, 927.5 MHz].
 
 ## Quantization and prefill speed
 
@@ -422,8 +486,10 @@ such as SigLIP's 72 in SmolVLM2, keeps its attention on the CPU.
 ### Host threads for attention
 
 The attention handler's host walks (the Q conversion, the K copy, the V transpose, the mask copy
-and the output scatter) run while the scheduler waits. `ROCKET_FA_THREADS=4` spreads them over
-the four A76 cores:
+and the output scatter) run while the scheduler waits. `ROCKET_FA_THREADS` spreads them over the
+A76 cores, 4 workers by default. The workers are the dequantization pool's, so a larger number
+gives nothing, and `1` selects the serial walk. Four workers cut the walks to half of one worker's
+time:
 
 | `ROCKET_FA_THREADS` | Host walk time per prefill |
 |---:|---:|
@@ -433,10 +499,11 @@ the four A76 cores:
 **Conditions:** Gemma-4-12B F16, `pp2048`, host pinned to the A76 cores, RK1 at 927.5 MHz (the
 900 MHz request), read from `ROCKET_FA_TIMING` in two processes a setting [HW sweep 2026-11-29].
 
-At 4 workers, prefill measured 1.003-1.029x as fast as at 1 over five pairs. The walks are 2.5% of
-a ~70 s prefill at 1 worker. The default stays 1 because the gain is measured on one model at one
-shape. The Q conversion and the output scatter run in NEON lanes. At 1 worker they cut the walks
-from 6.3 s to 1.7 s, and the same prefill runs 1.03-1.09x as fast.
+The prefill runs 1.003-1.029x as fast as at 1 worker on Gemma-4-12B F16 at `pp2048`. It runs
+1.015-1.032x on Llama-3.2-3B F16 at `pp4096`, on the RK1 at 1028 MHz. Both hold in all five pairs
+[HW sweep 2026-11-29]. Whisper-small's encode takes 0.98-0.99x the time at 4 workers, with
+identical transcripts [HW sweep 2026-11-30]. The Q conversion and the output scatter run in NEON
+lanes.
 
 ## CPU threads
 
@@ -455,8 +522,9 @@ The prefill gain holds with streamed weights: Gemma-4-12B F16 streams all of its
 gains 1.06x. The NPU's share of the work is the same either way. Decode gains least on the F16
 GGUFs, 1.32-1.33x, and most on the small and MoE ones, up to 4.22x on DeepSeek-V2-Lite.
 
-A CPU-only prefill is the exception: it runs 4-10% faster at 8 threads than at 4 [HW 2026-11-01],
-so the README's CPU baseline uses 8.
+A CPU-only prefill is the exception on the larger models. At 256 rows, 8 unpinned threads run at
+1.08-1.11x the 4 pinned threads' rate on `Q4_K_M` models of 3.8-9 B. They run at 0.88-0.98x on
+Qwen3.5-0.8B and Llama-3.2-3B [HW sweep 2026-11-29].
 
 The backend's host conversions around each offloaded matmul run on a pool of A76 threads
 (`ROCKET_CONVERT_THREADS`), between device calls while the NPU is idle. On the fp16 route these
@@ -495,8 +563,9 @@ default ([Encoder attention](#encoder-attention)).
 > as the list gives it.
 
 > [!NOTE]
-> A quantized Whisper model costs more CPU time than the F16 one. Its unnamed tensors keep the
-> encoder off the resident route, so each request dequantizes the encoder.
+> A quantized Whisper model dequantizes its encoder on every request, because its unnamed tensors
+> keep it off the resident route. On `small` the `q8_0` encode takes 1.28x the F16 encode's time, and
+> the `q5_1` one 1.02x, at the defaults [HW sweep 2026-11-30].
 
 ### Voice commands
 
