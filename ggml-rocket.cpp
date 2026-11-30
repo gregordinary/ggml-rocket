@@ -1239,22 +1239,18 @@ static bool rocket_flash_attn_unmasked(void) {
     static const int v = rocket_knob_int("ROCKET_FLASH_ATTN_UNMASKED", 1);
     return v > 0;
 }
-// ROCKET_FA_THREADS: worker count for the FLASH_ATTN_EXT handler's HOST gather and scatter.
-// 1 (the default) keeps the serial walks byte for byte. Those five walks -- the Q convert,
-// the K copy, the V transpose, the mask copy and the output scatter -- run on the dispatch
-// thread while the ggml scheduler waits, so the interval they occupy is wall and not
-// core-seconds: 5.44 s of a 97.8 s pinned prefill (gather 3.46, scatter 1.98) on gemma4-12b
-// F16 at pp2048 [HW readout 2026-09-03, ROCKET_FA_TIMING=1]. Threading them is therefore
-// capped at 5.6% x (1 - 1/k) of the wall with no exchange rate imported. The gain is now
-// MEASURED at k=4: 1.0389x of the pinned prefill wall, with G_k = 5.80 / 3.17 / 1.87 s at
-// 1 / 2 / 4 workers, and G_k = A/k + B fits a fixed residue of 0.55 s -- so four workers take
-// 89% of what any number would [HW sweep 2026-09-07, three arms x three passes, rotated]. The
-// default stays the serial path because the gain is one shape and one unit, and because
-// whether the split is bit-identical is open (see ROCKET_FA_CHECKSUM below). The value is
-// clamped to the shared dequant pool's worker count, since that pool is what runs the
-// chunks and a request above its size buys nothing.
+// ROCKET_FA_THREADS: worker count for the FLASH_ATTN_EXT handler's HOST gather and scatter, default
+// 4, clamped to the shared dequant pool's worker count (the pool runs the chunks, so a request above
+// its size buys nothing). The walks -- the Q convert, the K copy, the V transpose, the mask copy and
+// the output scatter -- run on the dispatch thread while the ggml scheduler waits, so what they take
+// is wall. Four workers against one is 1.015-1.032x of an F16 prefill on Llama-3.2-3B at pp4096 (five
+// rotated pairs) and 1.003-1.029x on Gemma-4-12B at pp2048 (five pairs), above 1 in all ten, and
+// halves the walks (1.74 -> 0.87 s a Gemma prefill) [HW sweep 2026-11-29, RK1, SPLL programmed]. A
+// chunk writes a disjoint range of rows and computes what the serial walk computes: the test suite
+// holds the row converters bit-identical at every chunk count on the host. 1 is the serial walk,
+// byte for byte, with no pool touched.
 static int rocket_fa_threads(void) {
-    static const int v = [] { const int x = rocket_knob_int("ROCKET_FA_THREADS", 1); return x < 1 ? 1 : x; }();
+    static const int v = [] { const int x = rocket_knob_int("ROCKET_FA_THREADS", 4); return x < 1 ? 1 : x; }();
     return v;
 }
 // ROCKET_FA_QSCALE (default 1): fold the op's scale into Q as the handler converts Q to fp16,
@@ -5822,7 +5818,7 @@ static void ggml_backend_rocket_free(ggml_backend_t backend) {
 // the device: the handler runs on the dispatch thread while the ggml scheduler waits, so
 // every millisecond in them is a millisecond of prefill wall. rk_fa_walk is the one place
 // that decides whether a walk runs inline or fans out, so all five walks answer to a
-// single knob and the default stays the loop that shipped.
+// single knob, and ROCKET_FA_THREADS=1 is the loop that runs inline.
 //
 // The fan-out borrows the process-wide dequant pool rather than creating a second one.
 // The two never overlap -- a graph's ops are computed one at a time on the calling thread,
