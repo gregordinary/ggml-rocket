@@ -308,8 +308,8 @@ rotation at their defaults [HW sweep 2026-11-22].
 
 **Not characterized:** the per-call int4 route on the backend of 2026-11-11.
 
-Resident int4 runs at 0.28x resident fp16, with the weights' NPU footprint at about a quarter of
-fp16's. A deep-`K` matmul in group-wise int4 reads back ~120 K-group partials, where fp16 with
+Resident int4 runs at 0.34x resident fp16 on Gemma-4-12B (12.4 against 36.8 t/s at `pp512`
+[HW sweep 2026-11-30]), with the weights' NPU footprint at about a quarter of fp16's. A deep-`K` matmul in group-wise int4 reads back ~120 K-group partials, where fp16 with
 K-accumulation reads back once, and that keeps int4 slower. On an earlier build at ~816 MHz, the
 per-call int4 route ran at about half that build's resident int4 rate.
 

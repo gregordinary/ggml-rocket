@@ -116,6 +116,22 @@ once, so prefill has neither the per-micro-batch dequantization nor the per-call
 weight, at the default `-b` and `-ub` on a 31 GiB board [HW sweep 2026-11-29/30]. The Gemma and
 Qwen3.6-27B rows are one measurement each.
 
+Sharing resident groups raises these rows further. Matmuls of one scheduler split that read one
+activation, such as `ffn_gate` and `ffn_up`, use one resident weight. The driver writes each result
+into its destination once. Against the build of the table's rows:
+
+| Model, `Q4_K_M` | `auto`, `pp512` | `auto`, `pp2048` | Streamed, `pp512` | Streamed, `pp2048` |
+|---|---:|---:|---:|---:|
+| Llama-3.2-3B | 1.13x | 1.14x | 1.04x | 1.05-1.06x |
+| Ministral-3-3B | 1.10x | 1.11x | Not measured | Not measured |
+| Qwen3.5-9B | 1.08x | 1.07-1.10x | 1.02-1.05x | Not measured |
+| Qwen3.5-0.8B | 1.01-1.04x | 0.97-1.05x | 0.99-1.14x | 1.00-1.01x |
+
+**Conditions:** RK1 at 927.5 MHz, governor `performance`.
+The Llama row ran the library at its default `-O3`, and the others ran it at `-O2`
+([MEASUREMENTS.md](MEASUREMENTS.md#shared-resident-groups-and-direct-outputs))
+[HW sweep 2026-11-30].
+
 On three models of 3-4 B, a resident `Q4_K_M` GGUF prefills at 0.95-1.00x the resident F16 one
 [HW sweep 2026-08-29/31]. Its perplexity is bit-identical to the streamed route's.
 
@@ -349,9 +365,9 @@ weights and cost 5.6-9.0% of the `pp512` rate against `0`. At `pp2048` it cost 7
 Ministral-3-8B-Instruct and 4-8% on Qwen3.5-9B.
 
 On the same board at `pp512`, the int8 route's whole-tile plan (`ROCKET_MM_STREAM_INT8=0`) runs
-Gemma-4-12B-it at 0.48-0.51x its streamed plan and 0.71-0.74x resident fp16. Resident int4 has no
-streamed plan, and runs at 0.28x resident fp16 there with all 325 weights resident [HW sweep
-2026-11-22].
+Gemma-4-12B-it at 0.48-0.51x its streamed plan. That is 0.71-0.74x resident fp16 [HW sweep
+2026-11-22]. Resident int4 has no streamed plan. It runs at 0.34x resident fp16 there
+[HW sweep 2026-11-30].
 
 Use the int8 route to hold a model's weights resident in half the RAM resident fp16 takes. Use
 int4 and a quantized GGUF to fit a model in less RAM. [MODELS.md](MODELS.md#precisions) gives
@@ -527,11 +543,11 @@ A CPU-only prefill is the exception on the larger models. At 256 rows, 8 unpinne
 Qwen3.5-0.8B and Llama-3.2-3B [HW sweep 2026-11-29].
 
 The backend's host conversions around each offloaded matmul run on a pool of A76 threads
-(`ROCKET_CONVERT_THREADS`), between device calls while the NPU is idle. On the fp16 route these
-are the activation's row scaling and the output's unscaling. Spread over the A76 cores they raise
-Ministral-3-8B F16 at `pp512` 1.016-1.024x with resident fp16 weights and 1.010-1.014x on the
-default route, with unchanged output. The output pass writes 4 bytes for each 2 it reads. It
-already runs near the DRAM rate on one core, so more threads gain little there.
+(`ROCKET_CONVERT_THREADS`), between device calls while the NPU is idle. On the fp16 route this is
+the activation's row scaling, and the driver unscales the output as it reads it. An earlier build
+also unscaled the output on the pool. Spread over the A76 cores, its two passes raised
+Ministral-3-8B F16 at `pp512` 1.016-1.024x with resident weights. On the default route they raised
+it 1.010-1.014x.
 
 **Conditions:** CPU governor `performance`, a memory reset and a discarded warm-up process before
 every configuration, three passes in rotated order. The baseline is `ROCKET_CONVERT_THREADS=1` in

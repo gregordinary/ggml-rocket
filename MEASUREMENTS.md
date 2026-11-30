@@ -66,6 +66,57 @@ Qwen3.6-27B's and Gemma-4-12B's `auto` rows on the current backend are one pass 
 The other rows of the residency and micro-batch tables are three passes, except Qwen3.6-27B's
 streamed and `-ub 2048` rows, which are two. Repetitions were 1-3 a process.
 
+### Shared resident groups and direct outputs
+
+These figures compare the backend and the library before and after three changes to the host's work
+around a matmul. Resident groups cover quantized weights, and F16 weights at `K` 2048 and below. The
+fp16 routes convert a shared activation once. The driver writes each scaled result into its
+destination. The library's changes are in the same pairs:
+
+- One cache sync a job for an output buffer
+- Four rows a cube line in the scatters
+- Vector readbacks for int8, int4 and bf16
+- `-O3`
+
+The protocol is the one above, on the RK1 at 927.5 MHz and llama.cpp b11539.
+
+| Route | Model | `pp512` | `pp2048` | Passes |
+|---|---|---:|---:|---:|
+| `Q4_K_M`, `auto` residency | Llama-3.2-3B | 1.131-1.133x | 1.142-1.144x | 2 |
+| `Q4_K_M`, streamed | Llama-3.2-3B | 1.043-1.044x | 1.052-1.058x | 2 |
+| F16, resident | Gemma-4-12B | 1.041-1.049x | Not measured | 2 |
+| W4A4, resident | Gemma-4-12B | 1.501-1.591x | Not measured | 2 |
+| `Q4_K_M`, MoE | DeepSeek-V2-Lite | 1.063-1.071x | Not measured | 2 |
+
+The rows below ran the same changes with the library at `-O2`, which is level with `-O3` at `pp512`:
+
+| Route | Model | `pp512` | `pp2048` | Passes |
+|---|---|---:|---:|---:|
+| `Q4_K_M`, `auto` residency | Ministral-3-3B | 1.098-1.102x | 1.105-1.115x | 3 |
+| `Q4_K_M`, `auto` residency | Qwen3.5-9B | 1.077-1.085x | 1.065-1.097x | 2 |
+| `Q4_K_M`, `auto` residency | Qwen3.5-0.8B | 1.014-1.044x | 0.973-1.048x | 3 |
+| `Q4_K_M`, streamed | Qwen3.5-9B | 1.018-1.045x | Not measured | 2 |
+| `Q4_K_M`, streamed | Qwen3.5-0.8B | 0.991-1.137x | 0.997-1.014x | 3 |
+| F16, streamed | Llama-3.2-3B | 1.037-1.041x | Not measured | 3 |
+| F16, resident by default | Qwen3.5-0.8B | 0.925-1.049x | 0.991-1.067x | 3 |
+| W8A8, resident | Llama-3.2-3B | 1.043-1.048x | Not measured | 3 |
+| W4A4, resident | Llama-3.2-3B | 1.739-1.771x | Not measured | 3 |
+| bf16 | Llama-3.2-3B | 1.041-1.044x | Not measured | 3 |
+| MXFP4, MoE | gpt-oss-20b | 1.045-1.046x | Not measured | 2 |
+
+The 0.8B model's pairs spread more than the changes move them. The whisper-small pairs are five,
+over a 176 s recording. The F16 encoder runs at 1.075-1.093x and the `Q8_0` one at 1.032-1.037x.
+All 20 processes gave the same transcript. On the MoE rows, the fan-out of the per-expert passes
+alone is 1.027x on DeepSeek-V2-Lite and 1.023x on gpt-oss-20b.
+
+Perplexity is the same to every printed digit before and after, on 4 to 8 chunks of 1024 tokens of
+wikitext. The eight cases are:
+
+- Llama-3.2-3B `Q4_K_M`, streamed and resident
+- Qwen3.5-0.8B `Q4_K_M` resident, and F16
+- Llama-3.2-3B W8A8 and W4A4
+- DeepSeek-V2-Lite and gpt-oss-20b
+
 ## README
 
 The F16 and decode tables, the interactive turn, and the language-model figures dated 2026-11-01 in
