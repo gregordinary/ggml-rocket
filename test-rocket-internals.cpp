@@ -1654,7 +1654,7 @@ static void test_nvfp4_bf16(void) {
         }
         cos_w = fmin(cos_w, rocket_cosine_f32(wq.data(), wf.data(), wq.size()));
 
-        rocket_quant_act_int8_grouped(A.data(), qA.data(), M, K, group, asc.data());
+        rocket_quant_act_int8_grouped_rows([&](int64_t m) { return A.data() + m * K; }, qA.data(), M, K, group, asc.data());
         for (int64_t m = 0; m < M; m++)
             for (int64_t n = 0; n < N; n++) {
                 float acc = 0.0f;

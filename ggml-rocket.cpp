@@ -1659,15 +1659,22 @@ static inline float rk_pack_act_row(const float * row, ggml_fp16_t * d, int64_t 
     return s;
 }
 // The whole [M,K] activation, its rows fanned out over the big-core pool (rk_rows_fanout).
-static void rocket_pack_activations(const float * src, ggml_fp16_t * dst,
-                                    int64_t M, int64_t K, float * scales) {
+// Row m is read at row(m), so rows the caller has not gathered are packed from where they are.
+template <typename Row>
+static void rocket_pack_activations_rows(const Row & row, ggml_fp16_t * dst, int64_t M, int64_t K,
+                                         float * scales, int chunks) {
     const bool prof = rocket_convprof_on();
     const double t0 = prof ? rocket_now_ms() : 0.0;
-    rk_rows_fanout(rk_rows_chunks(M), M, [&](int, int64_t m0, int64_t m1) {
+    rk_rows_fanout(chunks, M, [&](int, int64_t m0, int64_t m1) {
         for (int64_t m = m0; m < m1; m++)
-            scales[m] = rk_pack_act_row(src + m * K, dst + m * K, K);
+            scales[m] = rk_pack_act_row(row(m), dst + m * K, K);
     });
     if (prof) rocket_convprof_add(rocket_now_ms() - t0, (double)M * K, false);
+}
+static void rocket_pack_activations(const float * src, ggml_fp16_t * dst,
+                                    int64_t M, int64_t K, float * scales) {
+    rocket_pack_activations_rows([&](int64_t m) { return src + m * K; }, dst, M, K, scales,
+                                 rk_rows_chunks(M));
 }
 
 // rocket_pack_activations into REUSED [Mp,K] scratch, with the pad rows cleared.
@@ -6498,34 +6505,35 @@ static inline void rk_quant_act_i8_group(const float * src, int8_t * dst, int gr
     *pscale = rk_quant_row<127>(src, dst, group);   // a group is a contiguous run, like a row
 }
 
-// A[M,K] f32 -> int8 [M,K] + per-(row, K-group) scale a_scale[m*nG + g]. Rows are
-// independent, so they fan across the persistent dequant pool for a prefill-sized M
+// How many chunks a per-expert pass over `elems` elements takes. An expert's rows are few, so
+// the threshold is work and not rows (RK_ROWS_FANOUT_MIN would leave most experts serial): below
+// it, waking the pool costs as much as the pass. 16384 and 65536 read the same on DeepSeek-V2-Lite
+// and gpt-oss-20b, 1.02-1.03x the serial passes at pp512 [HW sweep 2026-11-30, RK1].
+static constexpr int64_t RK_MOE_FANOUT_MIN_ELEMS = 65536;
+static int rk_moe_chunks(int64_t elems) {
+    if (elems < RK_MOE_FANOUT_MIN_ELEMS || rocket_convert_threads() == 1 || rocket_dequant_threads() <= 1)
+        return 1;
+    return rocket_get_dequant_pool().size();
+}
+
+// A's M rows, row m at row(m), f32 -> int8 [M,K] + per-(row, K-group) scale a_scale[m*nG + g].
+// The rows are read where the graph left them, so an expert's scattered input rows need no
+// gather first. They are independent, so they fan across the persistent dequant pool
 // (bit-identical to the serial loop). Pad rows M..Mp are the caller's business.
-static void rocket_quant_act_int8_grouped(const float * src, int8_t * dst, int64_t M,
-                                          int64_t K, int group, float * a_scale) {
+template <typename Row>
+static void rocket_quant_act_int8_grouped_rows(const Row & row, int8_t * dst, int64_t M,
+                                               int64_t K, int group, float * a_scale) {
     const bool prof = rocket_convprof_on();
     const double t0 = prof ? rocket_now_ms() : 0.0;
     const int nG = (int)(K / group);
-
-    auto quant_rows = [&](int64_t m0, int64_t m1) {
-        for (int64_t m = m0; m < m1; m++)
+    rk_rows_fanout(rk_moe_chunks(M * K), M, [&](int, int64_t m0, int64_t m1) {
+        for (int64_t m = m0; m < m1; m++) {
+            const float * src = row(m);
             for (int g = 0; g < nG; g++)
-                rk_quant_act_i8_group(src + m * K + (size_t)g * group,
-                                      dst + m * K + (size_t)g * group,
+                rk_quant_act_i8_group(src + (size_t)g * group, dst + m * K + (size_t)g * group,
                                       group, a_scale + m * nG + g);
-    };
-
-    const int nthr = rocket_dequant_threads();
-    if (M < 64 || nthr <= 1) {
-        quant_rows(0, M);
-    } else {
-        rocket_dequant_pool & pool = rocket_get_dequant_pool();
-        const int64_t per = (M + pool.size() - 1) / pool.size();
-        pool.run([&](int i) {
-            const int64_t m0 = (int64_t)i * per, m1 = m0 + per > M ? M : m0 + per;
-            if (m0 < m1) quant_rows(m0, m1);
-        });
-    }
+        }
+    });
     // Counted on the MoE line, not the dense W8A8 one: this quant is reached only from
     // ggml_backend_rocket_mul_mat_id, and it is the host lever that route is judged on.
     if (prof) { rocket_moeprof_arm(); g_moeprof.quant += rocket_now_ms() - t0; }
@@ -7407,18 +7415,23 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
 
     // Scatter one expert's [M_e,N] fp16 result (undoing the per-row activation
     // scale, with the weight's pre-scale folded into it) into each row's dst[:, slot, tok].
+    // Its rows are distinct (slot, token) pairs, so the chunks write disjoint destinations.
     auto scatter_fp16 = [&](const ggml_fp16_t * C16, const float * scales, int64_t r0, int64_t M_e) {
-        for (int64_t r = 0; r < M_e; r++) {
-            float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
-            rk_unpack_row(C16 + (size_t)r * N, drow, N, scales[r]);
-        }
+        rk_rows_fanout(rk_moe_chunks(M_e * N), M_e, [&](int, int64_t a, int64_t z) {
+            for (int64_t r = a; r < z; r++) {
+                float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
+                rk_unpack_row(C16 + (size_t)r * N, drow, N, scales[r]);
+            }
+        });
     };
-    // Scatter a [M_e,N] f32 CPU-fallback result (no scale; computed from raw inputs).
+    // Scatter a [M_e,N] f32 result: the native route's, or a CPU fallback's (no scale).
     auto scatter_f32 = [&](const float * Cf, int64_t r0, int64_t M_e) {
-        for (int64_t r = 0; r < M_e; r++) {
-            float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
-            memcpy(drow, Cf + (size_t)r * N, (size_t)N * sizeof(float));
-        }
+        rk_rows_fanout(rk_moe_chunks(M_e * N), M_e, [&](int, int64_t a, int64_t z) {
+            for (int64_t r = a; r < z; r++) {
+                float * drow = (float *)((char *)dst->data + tok[r0 + r] * nb_d_tok + slot[r0 + r] * nb_d_slot);
+                memcpy(drow, Cf + (size_t)r * N, (size_t)N * sizeof(float));
+            }
+        });
     };
 
     // --- native-quant route: is it available for THIS op? ---
@@ -7455,20 +7468,30 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
 
         const char * W_src = (const char *)as->data + e * as->nb[2];   // expert weight [N,K]
 
-        // gather this expert's M_e input rows into a dense [M_e,K] f32 tile (both routes
-        // consume it: the native one quantizes it, the fp16 one packs it)
-        const double t_gather = prof ? rocket_now_ms() : 0.0;
+        // This expert's input row r, where the graph left it. The native route quantizes it
+        // from there.
+        auto src_row = [&](int64_t r) -> const float * {
+            const int64_t i11 = slot[r0 + r] % ne11;   // b's slot (broadcast when ne11==1)
+            const int64_t i12 = tok[r0 + r];
+            return (const float *)((const char *)b->data + i12 * nb_b_tok + i11 * nb_b_slot);
+        };
+        // The M_e rows gathered into a dense [M_e,K] f32 tile, which the fp16 route, the CPU
+        // fallbacks and the cosine probe read. Gathered on first use.
         // Every buffer below is grow-only (rk_scratch): the router hands each expert a different
         // M_e, and a plain resize() would shrink the vector for a small expert and zero the tail
         // again for the next large one, a write of bytes that are then written a second time.
-        float * Af32 = rk_scratch(ctx->moe_Af32, (size_t)M_e * K);
-        for (int64_t r = 0; r < M_e; r++) {
-            const int64_t i11 = slot[r0 + r] % ne11;   // b's slot (broadcast when ne11==1)
-            const int64_t i12 = tok[r0 + r];
-            const float * src = (const float *)((const char *)b->data + i12 * nb_b_tok + i11 * nb_b_slot);
-            memcpy(Af32 + (size_t)r * K, src, (size_t)K * sizeof(float));
-        }
-        if (prof) g_moeprof.gather += rocket_now_ms() - t_gather;
+        float * gathered = nullptr;
+        auto dense_rows = [&]() -> const float * {
+            if (gathered) return gathered;
+            const double t_gather = prof ? rocket_now_ms() : 0.0;
+            float * Af32 = rk_scratch(ctx->moe_Af32, (size_t)M_e * K);
+            rk_rows_fanout(rk_moe_chunks(M_e * K), M_e, [&](int, int64_t a, int64_t z) {
+                for (int64_t r = a; r < z; r++)
+                    memcpy(Af32 + (size_t)r * K, src_row(r), (size_t)K * sizeof(float));
+            });
+            if (prof) g_moeprof.gather += rocket_now_ms() - t_gather;
+            return gathered = Af32;
+        };
 
         // ---- route 1: NATIVE-QUANT (resident int8 codes, group-wise scales) ----
         if (group > 0) {
@@ -7491,7 +7514,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                     memset(qA + (size_t)M_e * K, 0, (size_t)(Mb - M_e) * K);
                     std::fill(a_scale + (size_t)M_e * nG, a_scale + (size_t)Mb * nG, 1.0f);
                 }
-                rocket_quant_act_int8_grouped(Af32, qA, M_e, K, group, a_scale);
+                rocket_quant_act_int8_grouped_rows(src_row, qA, M_e, K, group, a_scale);
 
                 // The primitive applies a_scale[m,g]*b_scale[n,g] to each K-group's int32
                 // partial INSIDE the readback loop the integer partials already force, and
@@ -7514,7 +7537,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                     // against the fp64 CPU reference. See rocket_moe_cosine_on.
                     if (cos_probe && e == cos_expert) {
                         float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
-                        rocket_cpu_matmul_slice(Af32, (const void *)W_src, wt, Cf32, M_e, N, K);
+                        rocket_cpu_matmul_slice(dense_rows(), (const void *)W_src, wt, Cf32, M_e, N, K);
                         const double c = rocket_cosine_f32(Cgw, Cf32, (size_t)M_e * N);
                         if (!g_moecos_armed) { atexit(rocket_moecos_dump); g_moecos_armed = 1; }
                         g_moecos.sum += c;
@@ -7563,7 +7586,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
         if (Mp > M_e)   // clear the pad rows (moe_A16 is reused, so they may be stale)
             memset(A16 + (size_t)M_e * K, 0, (size_t)(Mp - M_e) * K * sizeof(ggml_fp16_t));
         float * scales = rk_scratch(ctx->moe_scales, (size_t)M_e);
-        rocket_pack_activations(Af32, A16, M_e, K, scales);
+        rocket_pack_activations_rows(src_row, A16, M_e, K, scales, rk_moe_chunks(M_e * K));
 
         // expert weight slice [N,K]: F16 zero-copy, else dequant->fp16 (F32/BF16/quant), under
         // the pre-scale when the op declares an accumulator below F16
@@ -7583,7 +7606,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                 // CPU-fallback this expert straight from the raw weight.
                 float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
                 ctx->n_cpu_fallbacks++;
-                rocket_cpu_matmul_slice(Af32, (const void *)W_src, wt, Cf32, M_e, N, K);
+                rocket_cpu_matmul_slice(dense_rows(), (const void *)W_src, wt, Cf32, M_e, N, K);
                 scatter_f32(Cf32, r0, M_e);
                 continue;
             }
@@ -7603,7 +7626,7 @@ static int ggml_backend_rocket_mul_mat_id(ggml_backend_rocket_context * ctx, ggm
                                __func__, rc, (long long)e, (long long)M_e, (long long)K, (long long)N);
             float * Cf32 = rk_scratch(ctx->moe_Cf32, (size_t)M_e * N);
             ctx->n_cpu_fallbacks++;
-            rocket_cpu_matmul_slice(Af32, (const void *)W_src, wt, Cf32, M_e, N, K);
+            rocket_cpu_matmul_slice(dense_rows(), (const void *)W_src, wt, Cf32, M_e, N, K);
             scatter_f32(Cf32, r0, M_e);
             continue;
         }
