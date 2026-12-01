@@ -28,7 +28,8 @@ needs an environment variable. Add the settings the table gives for the workload
 | Workload | Precision | Add | Effect |
 |---|---|---|---|
 | Interactive chat, short prompts | Any | `taskset 0xf0 -t 4`, and a `Q4_K_M` GGUF for decode t/s | The turn is decode-bound, so the quantization and the thread placement set its speed. A quantized prompt under 48 rows stays on the CPU, and an F16 one under 24 |
-| Agentic, RAG or long prompts | Quantized GGUF whose fp16 form fits RAM, wholly or mostly | `ROCKET_QUANT_RESIDENT=auto`, at the default `-ub` | 1.27-1.44x the default configuration's prefill on six `Q4_K_M` models of 2-9 B that fit wholly, 1.40x on Gemma-4-12B and 1.33x on Phi-4 (14B). Needs free RAM of about the fp16 model size ([Quantized weights](#quantized-weights)) |
+| Agentic, RAG or long prompts | Quantized GGUF whose fp16 form fits RAM, wholly or mostly | `ROCKET_QUANT_RESIDENT=auto`, at the default `-ub` | 1.38-1.54x the default configuration's prefill at `pp2048` on six `Q4_K_M` models of 2-9 B that fit wholly, 1.40x on Gemma-4-12B and 1.36x on Phi-4 (14B). Needs free RAM of about the fp16 model size ([Quantized weights](#quantized-weights)) |
+| Any prefill, on a board shared with other processes | Quantized GGUF | `ROCKET_QUANT_RESIDENT=<N>`, a budget of `N` MB | 1.11x, 1.20x and 1.33x the default on Llama-3.2-3B for 1300, 2600 and 3900 MB of the 5232 MB copy ([A budget](#a-budget)) |
 | Agentic, RAG or long prompts | Quantized GGUF whose fp16 form mostly does not fit, such as Qwen3.6-27B | `-b 2048 -ub 2048` | 1.07-1.33x the default `-ub 512` on nine models of 2-27 B, and 0.91-0.97x on Qwen3.5-0.8B ([Quantized GGUFs](#quantized-ggufs)) |
 | Agentic or RAG, repeated prefill | F16, with RAM for ~2x the model | `ROCKET_F16_RESIDENT=auto`, and `ROCKET_N_THREADS=6` where the IOVA window fills | 1.13-1.21x the default configuration's prefill on four models of 3-9 B ([F16 weights](#f16-weights)) |
 | Agentic or RAG, repeated prefill | F16, with RAM for ~1.5x the model | `ROCKET_INT8=1 ROCKET_INT8_RESIDENT=1` | 1.15-1.21x the default configuration's prefill on four models of 3-9 B ([Quantization and prefill speed](#quantization-and-prefill-speed)), at a wikitext perplexity 0.7-2.8% above fp16. Where free RAM holds the int8 budget at its 4096 MB minimum, the weights past it run on the fp16 route, 4-8% slower at 8-9 B |
@@ -98,39 +99,47 @@ backend of that date.
 once, so prefill has neither the per-micro-batch dequantization nor the per-call `packB`. Use
 `auto`, at the default `-ub`. It sizes its budget from free RAM:
 
-| Model | NPU, MHz | `pp512`, streamed, t/s | `pp512`, `auto`, t/s | Speedup, `pp512` | Speedup, `pp2048` | Weights resident |
-|---|---:|---:|---:|---:|---:|---:|
-| Qwen3.5-0.8B `Q4_K_M` | 1028 | 177.5-179.8 | 199.4-202.4 | 1.11-1.14x | 1.01-1.15x | 147 of 147 |
-| SmolVLM2-2.2B `Q4_K_M` | 1028 | 152.8-153.3 | 203.5-204.4 | 1.33x | 1.27-1.28x | 165 of 165 |
-| Llama-3.2-3B `Q4_K_M` | 927.5 | 92.3-92.5 | 128.2-128.3 | 1.39x | 1.37-1.38x | 193 of 193 |
-| Ministral-3-3B `Q4_K_M` | 1028 | 88.7-88.8 | 121.8-122.3 | 1.37-1.38x | 1.33-1.34x | 179 of 179 |
-| Phi-4-mini `Q4_K_M` | 1028 | 89.1-89.3 | 126.2-126.5 | 1.42x | 1.39x | 126 of 126 |
-| Ministral-3-8B `Q4_K_M` | 1028 | 43.1-43.2 | 63.6-63.8 | 1.48x | 1.43-1.44x | 235 of 235 |
-| Qwen3.5-9B `Q4_K_M` | 927.5 | 38.3-39.8 | 53.7-54.2 | 1.35-1.41x | 1.36-1.39x | 197 of 197 |
-| Gemma-4-12B `Q4_K_M` | 927.5 | 25.5 | 34.9 | 1.37x | 1.40x | 305-307 of 325 |
-| Gemma-4-12B `Q8_0` | 927.5 | 26.4 | 32.8 | 1.24x | 1.24x | 234-237 of 325 |
-| Phi-4 (14B) `Q4_K_M` | 1028 | 24.9 | 33.8-34.0 | 1.36x | 1.33x | 202-209 of 277 |
-| Qwen3.6-27B `Q4_K_M` | 927.5 | 11.8 | 12.6 | 1.07x | 1.09x | 91-93 of 397 |
+| Model | NPU, MHz | `pp512`, streamed, t/s | `pp512`, `auto`, t/s | Speedup, `pp512` | Speedup, `pp2048` | fp16 copy, GiB | Weights resident |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-0.8B `Q4_K_M` | 1028 | 175.5-183.4 | 191.4-194.8 | 1.06-1.10x | 1.07-1.17x | 0.9 | 147 of 147 |
+| SmolVLM2-2.2B `Q4_K_M` | 1028 | 159.3-159.8 | 227.2-228.9 | 1.43x | 1.38-1.39x | 2.9 | 165 of 165 |
+| Llama-3.2-3B `Q4_K_M` | 927.5 | 93.9-94.2 | 141.2-141.9 | 1.50-1.51x | 1.50-1.51x | 5.1 | 193 of 193 |
+| Ministral-3-3B `Q4_K_M` | 1028 | 91.6-92.2 | 134.7-135.2 | 1.47x | 1.44x | 5.5 | 179 of 179 |
+| Phi-4-mini `Q4_K_M` | 1028 | 92.6-92.7 | 134.0-134.2 | 1.45x | 1.45x | 5.9 | 126 of 126 |
+| Ministral-3-8B `Q4_K_M` | 1028 | 44.3-44.4 | 69.3-69.4 | 1.56-1.57x | 1.52-1.54x | 13.5 | 235 of 235 |
+| Qwen3.5-9B `Q4_K_M` | 927.5 | 39.8-40.0 | 56.0-56.7 | 1.40-1.43x | 1.44x | 12.6 | 197 of 197 |
+| Gemma-4-12B `Q4_K_M` | 927.5 | 26.4 | 35.2-36.9 | 1.33-1.40x | 1.40x | 18.5-18.9 | 300-307 of 325 |
+| Gemma-4-12B `Q8_0` | 927.5 | 27.3 | 34.5 | 1.26x | Not measured | 14.4-14.8 | 237-240 of 325 |
+| Phi-4 (14B) `Q4_K_M` | 1028 | 25.6-25.7 | 34.3-35.3 | 1.34-1.38x | 1.35-1.36x | 17.6-17.8 | 195-197 of 277 |
+| Qwen3.6-27B `Q4_K_M` | 927.5 | 12.0 | 13.0 | 1.09x | Not measured | 10.8 | 94-97 of 397 |
 
 **Conditions:** `ROCKET_QUANT_RESIDENT=auto` against the default configuration, which streams every
-weight, at the default `-b` and `-ub` on a 31 GiB board [HW sweep 2026-11-29/30]. The Gemma and
-Qwen3.6-27B rows are one measurement each.
+weight, at the default `-b` and `-ub` on a 31 GiB board [HW sweep 2026-11-30]. The Gemma `Q8_0` and
+Qwen3.6-27B rows are one measurement each. The resident counts of the partly resident rows vary with
+the RAM free at load ([MEASUREMENTS.md](MEASUREMENTS.md#shared-resident-groups-and-direct-outputs)).
 
-Sharing resident groups raises these rows further. Matmuls of one scheduler split that read one
-activation, such as `ffn_gate` and `ffn_up`, use one resident weight. The driver writes each result
-into its destination once. Against the build of the table's rows:
+A process's peak RAM use exceeds the streamed one's by the copy and 0.6-1.0 GiB more on the models of
+3-9 B.
 
-| Model, `Q4_K_M` | `auto`, `pp512` | `auto`, `pp2048` | Streamed, `pp512` | Streamed, `pp2048` |
+Matmuls of one scheduler split that read one activation, such as `ffn_gate` and `ffn_up`, share one
+resident weight. That is worth 1.03-1.07x on Llama-3.2-3B and the two Ministral models. It is level on
+Phi-4-mini, whose file already packs the projections, and on Qwen3.5-9B. `ROCKET_NO_FUSE=1` turns it
+off.
+
+#### A budget
+
+`ROCKET_QUANT_RESIDENT=<N>` holds `N` MB of weights and streams the rest. Use it where other processes
+need the RAM, because `auto` takes what is free when the model loads. The copy stays allocated until
+the process exits. The speedup follows the RAM held:
+
+| `ROCKET_QUANT_RESIDENT` | Weights resident | fp16 copy, MB | `pp512` speedup | `pp2048` speedup |
 |---|---:|---:|---:|---:|
-| Llama-3.2-3B | 1.13x | 1.14x | 1.04x | 1.05-1.06x |
-| Ministral-3-3B | 1.10x | 1.11x | Not measured | Not measured |
-| Qwen3.5-9B | 1.08x | 1.07-1.10x | 1.02-1.05x | Not measured |
-| Qwen3.5-0.8B | 1.01-1.04x | 0.97-1.05x | 0.99-1.14x | 1.00-1.01x |
+| `1300` | 25% | 1296 | 1.11x | 1.11x |
+| `2600` | 50% | 2598 | 1.20-1.21x | 1.21x |
+| `3900` | 75% | 3900 | 1.32-1.34x | 1.33-1.34x |
+| `auto` | 100% | 5232 | 1.50-1.51x | 1.50-1.51x |
 
-**Conditions:** RK1 at 927.5 MHz, governor `performance`.
-The Llama row ran the library at its default `-O3`, and the others ran it at `-O2`
-([MEASUREMENTS.md](MEASUREMENTS.md#shared-resident-groups-and-direct-outputs))
-[HW sweep 2026-11-30].
+**Conditions:** Llama-3.2-3B `Q4_K_M`, as the table above [HW sweep 2026-11-30].
 
 On three models of 3-4 B, a resident `Q4_K_M` GGUF prefills at 0.95-1.00x the resident F16 one
 [HW sweep 2026-08-29/31]. Its perplexity is bit-identical to the streamed route's.
@@ -225,7 +234,8 @@ micro-batch size. `-b 2048 -ub 2048` spreads it over more rows, and needs no res
 
 **Conditions:** `pp2048`, each ratio over the streamed default `-ub` within one pass. `auto` is
 `ROCKET_QUANT_RESIDENT=auto` [HW sweep 2026-11-29/30]. The combined Phi-4 configuration stopped its
-admission at the reserve alone.
+admission at the reserve alone. The build is an earlier one, whose `auto` was slower than
+[Quantized weights](#quantized-weights) gives.
 
 With the two combined, 82% of Gemma-4-12B's weights and 70% of Phi-4's are resident, against 94%
 and 75% at the default `-ub`. On a partly resident model, `-ub 2048` takes RAM for compute buffers

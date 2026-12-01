@@ -53,16 +53,18 @@ Five builds of the backend ran it, in this order:
 | The first build | The NEON dequantization and today's library. A 256-row threshold, and declined MoE stacks on the CPU | The crossovers, the micro-batch and residency figures, the attention pairs, the MoE comparison of all-resident, all-streamed and half-budget placements |
 | The second build | The 48 and 96-row thresholds, and declined MoE stacks streaming from 48 rows | The tail lengths, the MoE budgets and stream thresholds, the MoE perplexities |
 | The third build | The current defaults, and `auto` holds the mapped GGUF | DeepSeek-V2-Lite at 344 and 384 tokens, the Whisper figures, the Gemma `Q8_0` decode, the check of the 48-row default |
-| The current backend | A declined weight is not dequantized | The `auto` rows of Phi-4, Gemma-4-12B and Qwen3.6-27B |
+| The fifth build | A declined weight is not dequantized | The `auto` rows of Phi-4, Gemma-4-12B and Qwen3.6-27B |
 
-Where every weight of a model fits, the first build and the current one place the same weights
+Where every weight of a model fits, the first build and the fifth one place the same weights
 under `auto`, and their streamed rates agree. Those models' rows hold. The partly resident models'
 first `auto` rows were measured on the first build, whose declined weights dequantized twice, and
-the current backend's rows replace them. A second variant of the current build kept the reserve
+the fifth build's rows replace them. A second variant of the fifth build kept the reserve
 alone as its minimum. It gives the reserve-alone column of the decode and prefill table, and the
 combined `auto` with `-b 2048 -ub 2048` rows of Gemma-4-12B and Phi-4.
 
-Qwen3.6-27B's and Gemma-4-12B's `auto` rows on the current backend are one pass of one repetition.
+Qwen3.6-27B's and Gemma-4-12B's `auto` rows on the fifth build are one pass of one repetition.
+[Shared resident groups and direct outputs](#shared-resident-groups-and-direct-outputs) replaces the
+residency table's `pp512` and `pp2048` figures.
 The other rows of the residency and micro-batch tables are three passes, except Qwen3.6-27B's
 streamed and `-ub 2048` rows, which are two. Repetitions were 1-3 a process.
 
@@ -108,6 +110,28 @@ The 0.8B model's pairs spread more than the changes move them. The whisper-small
 over a 176 s recording. The F16 encoder runs at 1.075-1.093x and the `Q8_0` one at 1.032-1.037x.
 All 20 processes gave the same transcript. On the MoE rows, the fan-out of the per-expert passes
 alone is 1.027x on DeepSeek-V2-Lite and 1.023x on gpt-oss-20b.
+
+A second series measured the residency table and the budgets on the final build alone, on both RK1
+boards. Streamed, `auto`, `auto` with `ROCKET_NO_FUSE=1` and the budgets rotated in each pass. The
+models up to 4 B ran three passes, the 8-14 B models two, and Qwen3.6-27B and the Gemma `Q8_0` one.
+The partly resident models also ran the earlier build under `auto`:
+
+| Comparison under `auto` | Model | `pp512` | `pp2048` |
+|---|---|---:|---:|
+| Fused over `ROCKET_NO_FUSE=1` | Llama-3.2-3B | 1.062-1.068x | 1.064-1.068x |
+| Fused over `ROCKET_NO_FUSE=1` | Ministral-3-3B | 1.052-1.055x | 1.043-1.044x |
+| Fused over `ROCKET_NO_FUSE=1` | Ministral-3-8B | 1.037-1.040x | 1.026-1.045x |
+| Fused over `ROCKET_NO_FUSE=1` | Phi-4-mini | 0.998-1.001x | 0.998-1.004x |
+| Fused over `ROCKET_NO_FUSE=1` | Qwen3.5-9B | 0.986-0.992x | 0.980-1.017x |
+| Final over earlier build | Gemma-4-12B `Q4_K_M` | 1.001-1.059x | 1.054-1.064x |
+| Final over earlier build | Gemma-4-12B `Q8_0` | 1.043x | Not measured |
+| Final over earlier build | Phi-4 (14B) | 1.058-1.071x | 1.068-1.072x |
+| Final over earlier build | Qwen3.6-27B | 1.031x | Not measured |
+
+The RAM figures come from the same build. A sampler read `MemAvailable` every 0.5 s through one
+`pp512` process, after a memory reset. `auto` took its lowest value 5.8 GiB further down than the
+streamed process on Llama-3.2-3B, 6.0 on Ministral-3-3B, 13.6 on Qwen3.5-9B and 1.1 on Qwen3.5-0.8B. A
+2600 MB budget on Llama-3.2-3B took it 3.1 GiB down.
 
 Perplexity is the same to every printed digit before and after, on 4 to 8 chunks of 1024 tokens of
 wikitext. The eight cases are:

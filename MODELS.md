@@ -130,13 +130,13 @@ backend:
 
 | Precision | Configuration | `pp512`, t/s | `pp2048`, t/s | Weights resident |
 |---|---|---:|---:|---:|
-| `Q4_K_M` | Streamed | 25.5 | 25.7 | None |
-| `Q4_K_M` | `ROCKET_QUANT_RESIDENT=auto` | 34.9 | 35.8 | 93-94% |
-| `Q8_0` | Streamed | 26.4 | 26.8 | None |
-| `Q8_0` | `ROCKET_QUANT_RESIDENT=auto` | 32.8 | 33.2 | 72-73% |
+| `Q4_K_M` | Streamed | 26.4 | 27.1 | None |
+| `Q4_K_M` | `ROCKET_QUANT_RESIDENT=auto` | 35.2-36.9 | 37.9-38.0 | 92-94% |
+| `Q8_0` | Streamed | 27.3 | Not measured | None |
+| `Q8_0` | `ROCKET_QUANT_RESIDENT=auto` | 34.5 | Not measured | 73-74% |
 
-**Conditions:** RK1 at 927.5 MHz, the default `-b` and `-ub`, `--repack 0`, one pass
-[HW sweep 2026-11-30]. The 4-thread CPU backend with its repack on runs the `Q4_K_M` at 6.24 t/s at
+**Conditions:** RK1 at 927.5 MHz, the default `-b` and `-ub`, `--repack 0`, two passes of the
+`Q4_K_M` and one of the `Q8_0` [HW sweep 2026-11-30]. The 4-thread CPU backend with its repack on runs the `Q4_K_M` at 6.24 t/s at
 `pp512`. The `auto` configurations stop admission with the 12 GiB `Q8_0` file still in memory
 ([TUNING.md](TUNING.md#quantized-weights)).
 
@@ -164,10 +164,13 @@ where it streams its weights. Its prefill there is the streamed rate, 0.72-0.73x
 
 Phi-4 has 14.66 B parameters with dense GQA, under llama.cpp's `llama` architecture rather than
 Phi-4-mini's `phi3`. Its F16 GGUF is 29.3 GB and does not fit a 31 GiB board, so it runs quantized.
-`Q4_K_M` prefills at 24.9 t/s streamed at `pp512` and the default `-ub`, 4.6x the 4-thread CPU
-backend with llama.cpp's weight repack on. Under `ROCKET_QUANT_RESIDENT=auto`, with 75% of its
-weights resident, it prefills at 33.8-34.0 t/s. At `pp2048` the configurations measure 24.0-24.1
-t/s streamed, 31.4-31.8 with `-b 2048 -ub 2048` and 31.9-32.1 with `auto` [HW sweep 2026-11-30].
+`Q4_K_M` prefills at 25.6-25.7 t/s streamed at `pp512` and the default `-ub`, 4.8x the 4-thread CPU
+backend with llama.cpp's weight repack on. Under `ROCKET_QUANT_RESIDENT=auto`, with 70-71% of its
+weights resident, it prefills at 34.3-35.3 t/s.
+
+At `pp2048` it measures 25.0-25.1 t/s streamed and
+33.9 with `auto` [HW sweep 2026-11-30]. An earlier build measured 31.4-31.8 t/s there with
+`-b 2048 -ub 2048`.
 Its wikitext perplexity differs from the CPU backend's by −0.09% at `Q8_0` and −0.31% at `Q4_K_M`.
 
 **Conditions:** RK1 at 1028 MHz.
@@ -180,14 +183,14 @@ Qwen3.5 (0.8B and 9B, dense GQA) and Qwen3.6-27B, a hybrid with Gated-DeltaNet l
 prefill on the NPU through the same drop-in. The DeltaNet and SSM-scan layers are CPU-only ops,
 and the FFN and the projections offload, so the hybrid keeps its speedup.
 
-Qwen3.6-27B at `Q4_K_M` prefills at 11.8 t/s streamed at `pp512`, 4.5x the 4-thread CPU backend
-with its weight repack on, which runs at 2.6 t/s. It prefills at 15.1-15.3 t/s at `pp2048` with
-`-b 2048 -ub 2048`. Under `ROCKET_QUANT_RESIDENT=auto`, which places 23% of its weights, it
-prefills at 12.6 t/s at `pp512` and 12.9 at `pp2048` [HW sweep 2026-11-29/30, 927.5 MHz].
+Qwen3.6-27B at `Q4_K_M` prefills at 12.0 t/s streamed at `pp512`, 4.6x the 4-thread CPU backend
+with its weight repack on, which runs at 2.6 t/s. Under `ROCKET_QUANT_RESIDENT=auto`, which places 24%
+of its weights, it prefills at 13.0 t/s at `pp512` [HW sweep 2026-11-30, 927.5 MHz]. With
+`-b 2048 -ub 2048` it prefills at 15.1-15.3 t/s at `pp2048` [HW sweep 2026-11-29].
 
 Qwen3.5-9B at F16 prefills at 36.1 t/s at `pp2048` and the default `-b` and `-ub`, 4.9x the CPU
-backend [HW sweep 2026-11-01]. Its `Q4_K_M` runs at 38.3-39.8 t/s streamed at `pp512` and 53.7-54.2
-under `auto` [HW sweep 2026-11-29, 927.5 MHz].
+backend [HW sweep 2026-11-01]. Its `Q4_K_M` runs at 39.8-40.0 t/s streamed at `pp512` and 56.0-56.7
+under `auto` [HW sweep 2026-11-30, 927.5 MHz].
 
 Qwen3.5-9B's wikitext perplexity differs from the CPU backend's by +0.05% at F16, −0.07% at
 `Q4_K_M` and −0.10% at `IQ4_XS`. Qwen3.6-27B's differs by −0.26% at `Q4_K_M` [HW sweep

@@ -81,6 +81,11 @@ An F16 GGUF takes the fp16 [route](#terms) with no conversion. A quantized GGUF 
 F16 copy. A BF16 GGUF converts to fp16 on every micro-batch, at ~0.55-0.6x the fp16 prefill rate,
 so convert it once with `llama-quantize in.gguf out.gguf f16`.
 
+> [!NOTE]
+> A quantized GGUF can prefill 1.4-1.6x as fast if you give it RAM. The setting is off by default:
+> `ROCKET_QUANT_RESIDENT=auto` uses the free RAM, and `ROCKET_QUANT_RESIDENT=2600` uses at most
+> 2600 MB. [RAM for prefill speed](#ram-for-prefill-speed) gives each model's cost.
+
 > [!CAUTION]
 > For a quantized GGUF, turn the host's weight repack off: pass `-nr` (`--no-repack`), or
 > `--repack 0` to `llama-bench`. With the repack on, the quantized weights stay on the CPU, and
@@ -126,8 +131,8 @@ The backend offloads the ops that dominate prefill, and the CPU backend computes
 ## Performance
 
 The backend speeds up prefill, a batched GEMM. At `pp2048` it prefills a dense F16 model at
-4.2-5.8x the 8-thread CPU backend. A dense `Q4_K_M` model of 2-27 B prefills at `pp512` at 3.1-4.7x
-the 4-thread CPU backend, and at 4.2-6.4x with `ROCKET_QUANT_RESIDENT=auto`. At `pp2048`, a MoE
+4.2-5.8x the 8-thread CPU backend. A dense `Q4_K_M` model of 2-27 B prefills at `pp512` at 3.3-4.8x
+the 4-thread CPU backend, and at 4.7-6.9x with `ROCKET_QUANT_RESIDENT=auto`. At `pp2048`, a MoE
 model prefills at 1.7-3.8x its rate with the experts on the CPU. Decode runs on the CPU, where it
 is bound by memory bandwidth and its rate follows the quantization, not the backend.
 
@@ -150,22 +155,66 @@ gives what that changes at `pp512`.
 
 | Model, `Q4_K_M` | Params | NPU, MHz | CPU, `pp512`, t/s | NPU, `pp512`, t/s | NPU with `auto` residency, `pp512`, t/s |
 |---|---:|---:|---:|---:|---:|
-| SmolVLM2-2.2B (multimodal) | 1.8B | 1028 | 48.7 | 153.1 (3.1x) | 204.0 (4.2x) |
-| Llama-3.2-3B | 3.2B | 927.5 | 25.8 | 92.4 (3.6x) | 128.3 (5.0x) |
-| Ministral-3-3B | 3.4B | 1028 | 26.0 | 88.8 (3.4x) | 122.1 (4.7x) |
-| Phi-4-mini | 3.8B | 1028 | 23.1 | 89.2 (3.9x) | 126.4 (5.5x) |
-| Ministral-3-8B | 8.5B | 1028 | 10.0 | 43.1 (4.3x) | 63.7 (6.4x) |
-| Qwen3.5-9B | 9.0B | 927.5 | 9.7 | 39.1 (4.0x) | 53.9 (5.5x) |
-| Gemma-4-12B | 11.9B | 927.5 | 6.2 | 25.5 (4.1x) | 34.9 (5.6x) |
-| Phi-4 (14B) | 14.7B | 1028 | 5.4 | 24.9 (4.6x) | 33.9 (6.3x) |
-| Qwen3.6-27B (hybrid) | 27.3B | 927.5 | 2.6 | 11.8 (4.5x) | 12.6 (4.8x) |
+| SmolVLM2-2.2B (multimodal) | 1.8B | 1028 | 48.7 | 159.5 (3.3x) | 228.2 (4.7x) |
+| Llama-3.2-3B | 3.2B | 927.5 | 25.8 | 94.1 (3.6x) | 141.6 (5.5x) |
+| Ministral-3-3B | 3.4B | 1028 | 26.0 | 91.8 (3.5x) | 134.9 (5.2x) |
+| Phi-4-mini | 3.8B | 1028 | 23.1 | 92.6 (4.0x) | 134.1 (5.8x) |
+| Ministral-3-8B | 8.5B | 1028 | 10.0 | 44.4 (4.4x) | 69.4 (6.9x) |
+| Qwen3.5-9B | 9.0B | 927.5 | 9.7 | 39.9 (4.1x) | 56.3 (5.8x) |
+| Gemma-4-12B | 11.9B | 927.5 | 6.2 | 26.4 (4.2x) | 36.0 (5.8x) |
+| Phi-4 (14B) | 14.7B | 1028 | 5.4 | 25.7 (4.8x) | 34.8 (6.5x) |
+| Qwen3.6-27B (hybrid) | 27.3B | 927.5 | 2.6 | 12.0 (4.6x) | 13.0 (5.0x) |
 
 **Conditions:** RK3588, SPLL programmed, CPU governor `performance`, llama.cpp b11539, the default
-`-b` and `-ub`, `taskset 0xf0 -t 4` [HW sweep 2026-11-29/30]. The CPU backend runs with llama.cpp's
-weight repack on, and the NPU backend with `--repack 0`. The `auto` column is
-`ROCKET_QUANT_RESIDENT=auto`. It holds every weight of the models up to 9 B resident. Of
-Gemma-4-12B's weights it holds 94%, of Phi-4's 75% and of Qwen3.6-27B's 23%.
-[TUNING.md](TUNING.md#quantized-weights) gives the other settings.
+`-b` and `-ub`, `taskset 0xf0 -t 4`. The CPU column is [HW sweep 2026-11-29/30] and the NPU columns
+are [HW sweep 2026-11-30]. The CPU backend runs with llama.cpp's weight repack on, and the NPU
+backend with `--repack 0`.
+
+The `auto` column is `ROCKET_QUANT_RESIDENT=auto`. It holds every weight
+of the models up to 9 B resident. Of Gemma-4-12B's weights it holds 93-94%, of Phi-4's 70-71% and of
+Qwen3.6-27B's 24%. [TUNING.md](TUNING.md#quantized-weights) gives the other settings.
+
+### RAM for prefill speed
+
+`ROCKET_QUANT_RESIDENT` is off by default because it costs RAM. A quantized GGUF is then streamed:
+each weight is dequantized as it is used, and nothing is held beyond the file. With the setting on,
+the backend holds an fp16 copy of each weight in NPU buffers, which is 2.4-2.8x the size of a
+`Q4_K_M` file. The output is the same either way.
+
+| Model, `Q4_K_M` | GGUF, GiB | fp16 copy under `auto`, GiB | `pp512` speedup over streamed |
+|---|---:|---:|---:|
+| SmolVLM2-2.2B | 1.0 | 2.9 | 1.43x |
+| Llama-3.2-3B | 1.9 | 5.1 | 1.51x |
+| Ministral-3-3B | 2.0 | 5.5 | 1.47x |
+| Phi-4-mini | 2.3 | 5.9 | 1.45x |
+| Ministral-3-8B | 4.8 | 13.5 | 1.56x |
+| Qwen3.5-9B | 5.3 | 12.6 | 1.41x |
+
+A budget in MB holds part of the copy and streams the rest. The speedup follows the RAM. On
+Llama-3.2-3B:
+
+| `ROCKET_QUANT_RESIDENT` | fp16 copy, GiB | `pp512`, t/s | Speedup |
+|---|---:|---:|---:|
+| Unset | 0 | 94.1 | 1.00x |
+| `1300` | 1.3 | 104.0 | 1.11x |
+| `2600` | 2.5 | 113.0 | 1.20x |
+| `3900` | 3.8 | 125.2 | 1.33x |
+| `auto` | 5.1 | 141.6 | 1.51x |
+
+Choose by what else runs on the board:
+
+- **A board dedicated to the model:** `auto`. It takes the RAM that is free when the model loads, and
+  leaves a reserve of 30% of the board's RAM or more.
+- **A board shared with other processes:** a budget in MB, such as `2600`. Leave RAM for the whole
+  GGUF too, because decode reads it.
+- **No RAM to spare:** leave it unset, and raise the micro-batch with `-b 2048 -ub 2048`.
+
+> [!CAUTION]
+> The copy stays allocated until the process exits. A process started later competes for what is left,
+> and `auto` does not shrink to make room for it.
+
+**Conditions:** as the `Q4_K_M` table. The Llama-3.2-3B figures are three passes [HW sweep 2026-11-30].
+A process peaks 0.6-1.0 GiB above the copy on the models of 3-9 B.
 
 | Model, MoE | GGUF | NPU, MHz | `pp2048`, experts on the CPU, t/s | `pp2048`, default, t/s | Speedup |
 |---|---|---:|---:|---:|---:|
@@ -238,7 +287,7 @@ mostly decode, so the quantization sets its length: 400 tokens take 250 s at F16
 `Q4_K_M`.
 
 Run this model as `Q4_K_M` with the NPU. Under `ROCKET_QUANT_RESIDENT=auto` it holds an fp16 copy
-of its weights, 13.8 GB, which needs a board with that RAM free. Without it, the 4.83 GB GGUF fits
+of its weights, 13.5 GiB, which needs a board with that RAM free. Without it, the 4.83 GB GGUF fits
 an 8 GB board and prefills more slowly, as [TUNING.md](TUNING.md#quantized-ggufs) describes.
 
 ## Hardware support
