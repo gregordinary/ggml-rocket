@@ -47,13 +47,19 @@ jobs:
           path: rocket-userspace
 
       # libdrm through pkg-config, and the rocket uAPI header, which the runner's kernel headers
-      # predate. The header is the mainline one, pinned to a kernel tag.
+      # predate. The header is the mainline one, pinned to a kernel tag. It comes through the API
+      # with the job's token, because raw.githubusercontent.com answers 429 to a shared runner
+      # address, and curl retries a 429.
       - name: Install the driver library's dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libdrm-dev
-          curl -fsSL -o rocket_accel.h \
-              https://raw.githubusercontent.com/torvalds/linux/v7.2/include/uapi/drm/rocket_accel.h
+          curl -fsSL --retry 5 -o rocket_accel.h \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/torvalds/linux/contents/include/uapi/drm/rocket_accel.h?ref=v7.2"
           sudo install -D -m 644 rocket_accel.h /usr/include/drm/rocket_accel.h
 
       - name: Fetch the host's ggml
