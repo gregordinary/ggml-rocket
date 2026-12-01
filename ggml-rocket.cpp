@@ -5107,24 +5107,24 @@ static void ggml_backend_rocket_mul_mat(ggml_backend_rocket_context * ctx, ggml_
     const int64_t N  = src0->ne[1];
     const int64_t M  = src1->ne[1];
 
-    // One-time hint: quantized weights run the per-microbatch dequant path, so a
-    // small micro-batch pays the dequant more often. RESIDENCY LEADS: over nine dense Q4_K_M models
-    // at pp2048, ROCKET_QUANT_RESIDENT=auto at the default -ub reads 1.27-1.44x the streamed default
-    // on seven of 2-12 B, 1.33x on Phi-4-14B, which places part of its weights, and 1.07x on
-    // Qwen3.5-0.8B. -b 2048 -ub 2048 without residency reads 1.08-1.33x on nine models of 2-27 B and
-    // 0.93x on the 0.8B, and costs no residency RAM. The two stacked beat auto alone only where part
-    // of the model streams: 1.47x on Gemma-4-12B and 1.37x on Phi-4-14B [HW sweep 2026-11-29/30, RK1,
+    // One-time hint, where residency is off: a streamed quantized weight is dequantized on every
+    // micro-batch. Residency is an opt-in because it trades RAM for speed, so the line names the cost
+    // and the budget form beside the gain. Over six dense Q4_K_M models of 2-9 B,
+    // ROCKET_QUANT_RESIDENT=auto at the default -ub reads 1.40-1.57x the streamed default at pp512 and
+    // its fp16 copy is 2.4-2.8x the file. -b 2048 -ub 2048 without residency reads 1.08-1.33x on nine
+    // models of 2-27 B and 0.93x on the 0.8B, and costs no residency RAM [HW sweep 2026-11-29/30, RK1,
     // SPLL programmed, llama.cpp b11539].
-    if (ggml_is_quantized(src0->type) && M < 2048) {
+    if (ggml_is_quantized(src0->type) && M < 2048 && !rocket_quant_resident_on()) {
         static std::atomic<bool> ub_hinted{false};
         if (!ub_hinted.exchange(true)) {
             // Emitted on the rocket_log channel (not GGML_LOG_*) so ROCKET_LOG_STDERR
             // can surface it even when the host silences ggml (e.g. llama-bench).
-            ROCKET_LOGI("[rocket] quantized prefill re-dequantizes per micro-batch at this "
-                        "-ub. ROCKET_QUANT_RESIDENT=auto removes it if the fp16 image fits RAM "
-                        "(measured 1.3-1.4x at 2-9 B). Where it does not fit, or fits in part, "
-                        "-b 2048 -ub 2048 amortizes the dequant instead (1.1-1.3x at 2-27 B, a "
-                        "loss at 0.8 B)\n");
+            ROCKET_LOGI("[rocket] quantized weights are streamed: dequantized on every micro-batch, "
+                        "with no RAM beyond the file. ROCKET_QUANT_RESIDENT=auto holds an fp16 copy of "
+                        "them instead, 1.4-1.6x the prefill at 2-9 B for about 2.4-2.8x a Q4_K_M file "
+                        "in RAM. ROCKET_QUANT_RESIDENT=<MB> caps that copy where other processes need "
+                        "the RAM. Without it, -b 2048 -ub 2048 amortizes the dequant (1.1-1.3x at "
+                        "2-27 B, a loss at 0.8 B)\n");
         }
     }
 
