@@ -336,10 +336,13 @@ one change naming cannot see. `-DGGML_ROCKET_STRICT_ABI=ON` turns that warning i
 
 The README's [Troubleshooting](README.md#rocket-device-not-listed-at-startup) lists the host
 versions it builds against. It builds with `-DGGML_ROCKET_STRICT_ABI=ON` against llama.cpp
-b11539 and whisper.cpp v1.9.5, both at version 3. On both, the NPU's greedy completion and
-transcripts are byte-identical to the CPU's [HW sweep 2026-10-09]. The source also compiles with
-that flag against ggml 1.0.0 (llama.cpp v1.0.0), still version 3. Built against a llama.cpp host
-on ggml 1.0.0, its `ctest` suite passes on the NPU [HW sweep 2026-11-22, llama.cpp `56eea9e4`].
+v1.2.0 and whisper.cpp v1.9.6, both at version 3. Its `ctest` suite passes on the RK3588's NPU
+against both.
+
+On both, the F16 models' greedy completions and transcripts are byte-identical to the CPU's. A
+quantized GGUF's completion can differ from the CPU's. Llama-3.2-3B `Q4_K_M` diverges partway
+through one. Its perplexity over one 2048-token chunk is 4.763 against the CPU's 4.761 [HW sweep
+2026-12-23].
 
 ### Op numbering check
 

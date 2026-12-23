@@ -516,18 +516,17 @@ llama.cpp and whisper.cpp each clone their own ggml, and the host's log names th
   track. The backend checks the numbering at load and refuses to register.
 
 This backend is checked against `GGML_BACKEND_API_VERSION` 2 and 3, and another version builds
-with a warning. It builds against the ggml of whisper.cpp 1.8.6 through 1.9.5 and of llama.cpp
-b10558 through b11539. llama.cpp moved to version 3 at b11351, and b11351 through b11401 label
+with a warning. It builds against the ggml of whisper.cpp 1.8.6 through 1.9.6 and of llama.cpp
+b10558 through v1.2.0. llama.cpp moved to version 3 at b11351, and b11351 through b11401 label
 that ggml 0.25.3. Read a host's API version from its `ggml/src/ggml-backend-impl.h`, not from
 the ggml version.
 
-ggml 1.0.0, the ggml of llama.cpp v1.0.0, keeps API version 3 but removes three ops. That
-renumbers the ops after them, `MUL_MAT` from 29 to 28. A 1.0.0 host refuses a `.so` built
-against an earlier ggml, and an earlier host refuses a 1.0.0 one. Both log the op-ordinal line
-above, and the cure is to rebuild against the host. The source needs no change: it compiles
-against ggml 1.0.0 with `-DGGML_ROCKET_STRICT_ABI=ON`. Built against a llama.cpp host on ggml
-1.0.0, its `ctest` suite passes on the RK3588's NPU [HW sweep 2026-11-22, llama.cpp
-`56eea9e4`].
+ggml 1.0.0, the ggml of llama.cpp v1.0.0 and whisper.cpp v1.9.6, keeps API version 3 but removes
+three ops. That renumbers the ops after them, `MUL_MAT` from 29 to 28. A 1.0.0 host refuses a
+`.so` built against an earlier ggml, and an earlier host refuses a 1.0.0 one. Both log the
+op-ordinal line above, and the cure is to rebuild against the host. The source needs no change:
+built against llama.cpp v1.2.0 and against whisper.cpp v1.9.6, its `ctest` suite passes on the
+RK3588's NPU [HW sweep 2026-12-23].
 
 If the device appears but runs zero matmuls, the backend was built without a working
 `offload_op`. See [Implementation notes](API.md#implementation-notes).
